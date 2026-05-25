@@ -1,0 +1,55 @@
+seed: 42
+mode: "train"
+
+
+trainer:
+  _target_: pytorch_lightning.Trainer
+  accelerator: "auto"
+  strategy: "ddp"
+  devices: "auto"
+  num_nodes: 1
+  max_epochs: 100
+  default_root_dir: "."
+  use_distributed_sampler: false
+  deterministic: false
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: 1
+  inference_mode: false
+
+
+optim:
+  lr: 3e-4
+  weight_decay: 1e-4
+
+
+# Visual encoders + adapters (same as the upstream Trifeatures recipe).
+model:
+  encoders:
+    - _target_: models.alexnet.AlexNetEncoder
+      latent_dim: 256
+      dropout: 0.5
+      global_pool: ""
+    - _target_: models.alexnet.AlexNetEncoder
+      latent_dim: 256
+      dropout: 0.5
+      global_pool: ""
+
+  visual_projection:
+    _target_: pl_modules.simclr.Siamese._build_mlp
+    in_dim: 256
+    mlp_dim: 1024
+    out_dim: 256
+
+  adapters:
+    - _target_: models.input_adapters.PatchedInputAdapter
+      num_channels: 256
+      stride_level: 1
+      patch_size_full: 1
+      dim_tokens: 512
+      image_size: 6
+    - _target_: models.input_adapters.PatchedInputAdapter
+      num_channels: 256
+      stride_level: 1
+      patch_size_full: 1
+      dim_tokens: 512
+      image_size: 6

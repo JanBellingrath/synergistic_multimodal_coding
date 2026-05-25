@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+
+# Environments
+.venv/
+venv/
+
+# Training artifacts
+runs/
+results/
+outputs/
+lightning_logs/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.jsonl
+
+# Repro scratch
+REPRO/
+REPRO_*

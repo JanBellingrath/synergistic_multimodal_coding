@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trifeatures-fast"
+version = "0.1.0"
+description = "Fast single-GPU reimplementation of SynfoNCE / InfMasking on bimodal Trifeatures."
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "Same as upstream InfMasking" }
+authors = [{ name = "trifeatures-fast" }]
+dependencies = [
+    "torch>=1.13",
+    "torchvision>=0.14",
+    "numpy>=1.21",
+    "scikit-learn>=1.0",
+    "pillow>=9.0",
+]
+
+[tool.setuptools]
+packages = ["trifeatures_fast"]

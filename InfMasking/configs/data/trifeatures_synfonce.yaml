@@ -1,0 +1,30 @@
+name: "trifeatures_synfonce"
+
+# SynfoNCE data module. It wraps the standard Trifeatures pipeline and adds
+# explicit conditional-neighbour expansion in the train collate.
+#
+# The asset file at `synfonce_assets_path` is produced offline by:
+#   python -m synfonce.preprocess --output <path> --biased --k 32 ...
+# Keep the dataset kwargs (seed, biased, share_attr, ...) in sync between
+# preprocessing and training, otherwise sample IDs become misaligned.
+
+data_module:
+  _target_: synfonce.data_module.TrifeaturesSynfoNCEDataModule
+  synfonce_assets_path: ???           # ../assets/synfonce_trifeatures.pt
+  k: 32
+  batch_size: 64
+  num_workers: 4
+  share_attr: "shape"
+  unique_attr: "texture"
+  synergy_attr: ["texture", "color"]
+  biased: true
+  max_size: 10000
+  num_per_combination: 3
+  seed: 42
+  # One of {"knn", "relational_invalid"}.
+  # - "knn" (default, baseline): draw negatives from conditioner KNN.
+  # - "relational_invalid": draw negatives uniformly from pair indices
+  #   that break the synergy relation with the anchor on the conditioning
+  #   side. Required for the SynfoNCE contrast to actually carry
+  #   relational signal on the biased Trifeatures setup.
+  negative_sampler: "knn"

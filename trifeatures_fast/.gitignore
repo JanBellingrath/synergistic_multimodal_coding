@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / dist
+build/
+dist/
+
+# Environments
+.venv/
+venv/
+env/
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local runs / artifacts (kept out of version control;
+# the canonical artifact locations are under /tmpdir/$USER/{cache,results,logs}).
+runs/
+results/
+*.pt
+*.pth
+*.ckpt
+*.jsonl
+sweep_summary.csv
+
+# Local OS files
+.DS_Store
