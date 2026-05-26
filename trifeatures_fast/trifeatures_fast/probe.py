@@ -46,13 +46,16 @@ def extract_pair_features(
     image_size: int,
     normalize: bool = True,
     batch_size: int = 512,
+    feature_space: str = "pre_projection",
 ) -> np.ndarray:
-    """Compute ``(N, embed_dim)`` features for every (im1, im2) pair.
+    """Compute ``(N, D)`` features for every (im1, im2) pair.
 
     ``pair_image_idx`` is ``(N, 2)`` integer numpy array of image indices into
-    the GPU image cache ``images``.  Uses ``model.encode_features`` so the
-    feature is the *pre-projection* fused CLS embedding (matches upstream
-    ``InfMasking.extract_features``).
+    the GPU image cache ``images``.
+
+    ``feature_space``:
+      - ``pre_projection``: ``model.encode_features`` (fused CLS before MLP).
+      - ``projected``: ``model.encode_all_modal``, L2-normalized (SynfoNCE z).
 
     Images go through the eval-time pipeline (no augmentation):
         center_crop_resize -> [optional] ImageNet normalize.
@@ -77,7 +80,15 @@ def extract_pair_features(
         if normalize:
             im1 = normalize_imagenet(im1)
             im2 = normalize_imagenet(im2)
-        out = model.encode_features([im1, im2])
+        if feature_space == "pre_projection":
+            out = model.encode_features([im1, im2])
+        elif feature_space == "projected":
+            out = model.encode_all_modal([im1, im2])
+            out = torch.nn.functional.normalize(out, p=2, dim=-1)
+        else:
+            raise ValueError(
+                f"feature_space must be 'pre_projection' or 'projected', "
+                f"got {feature_space!r}")
         feats.append(out.detach().cpu().float().numpy())
     return np.concatenate(feats, axis=0)
 
@@ -210,35 +221,47 @@ def run_probes(
     # and us use the *train-split* correlated pairs everywhere.
     corr_pairs = list(correlated_feature_pairs) if correlated_feature_pairs else train_corr_pairs
 
-    # ----- features -----
-    t0 = time.time()
-    train_X = extract_pair_features(model, images_train, probe_train_pairs,
-                                    image_size=cfg.image_size,
-                                    normalize=cfg.aug_normalize)
-    test_X = extract_pair_features(model, images_test, probe_test_pairs,
-                                   image_size=cfg.image_size,
-                                   normalize=cfg.aug_normalize)
-    feat_t = time.time() - t0
+    # ----- feature spaces to probe -----
+    space = getattr(cfg, "probe_feature_space", "pre_projection")
+    if space == "both":
+        spaces: List[Tuple[str, str]] = [
+            ("pre_projection", ""),
+            ("projected", "proj_"),
+        ]
+    elif space == "projected":
+        spaces = [("projected", "")]
+    else:
+        spaces = [("pre_projection", "")]
 
-    # ----- labels per task + fit -----
     scores: Dict[str, float] = {}
+    feat_t = 0.0
     fit_t = 0.0
-    for task in tasks:
-        train_y = build_task_labels(probe_train_pairs, labels_train, task,
-                                     share_attr, unique_attr, synergy_attr,
-                                     corr_pairs)
-        test_y = build_task_labels(probe_test_pairs, labels_test, task,
-                                    share_attr, unique_attr, synergy_attr,
-                                    corr_pairs)
-        tF = time.time()
-        accs = fit_eval_probe(train_X, train_y, test_X, test_y,
-                              C=cfg.probe_C, max_iter=cfg.probe_max_iter,
-                              seed=cfg.seed)
-        fit_t += time.time() - tF
-        # Primary metric for the run summary is the macro accuracy (matches
-        # upstream).  Also keep the micro number for easy debugging.
-        scores[f"acc1_{task}"] = accs["acc1_macro"]
-        scores[f"acc1_micro_{task}"] = accs["acc1_micro"]
+    for feat_space, prefix in spaces:
+        t0 = time.time()
+        train_X = extract_pair_features(
+            model, images_train, probe_train_pairs,
+            image_size=cfg.image_size, normalize=cfg.aug_normalize,
+            feature_space=feat_space)
+        test_X = extract_pair_features(
+            model, images_test, probe_test_pairs,
+            image_size=cfg.image_size, normalize=cfg.aug_normalize,
+            feature_space=feat_space)
+        feat_t += time.time() - t0
+
+        for task in tasks:
+            train_y = build_task_labels(probe_train_pairs, labels_train, task,
+                                         share_attr, unique_attr, synergy_attr,
+                                         corr_pairs)
+            test_y = build_task_labels(probe_test_pairs, labels_test, task,
+                                        share_attr, unique_attr, synergy_attr,
+                                        corr_pairs)
+            tF = time.time()
+            accs = fit_eval_probe(train_X, train_y, test_X, test_y,
+                                  C=cfg.probe_C, max_iter=cfg.probe_max_iter,
+                                  seed=cfg.seed)
+            fit_t += time.time() - tF
+            scores[f"{prefix}acc1_{task}"] = accs["acc1_macro"]
+            scores[f"{prefix}acc1_micro_{task}"] = accs["acc1_micro"]
 
     scores["probe_feature_extract_s"] = feat_t
     scores["probe_fit_s"] = fit_t

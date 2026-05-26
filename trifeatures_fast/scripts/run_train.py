@@ -70,26 +70,6 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--no-synfonce", dest="synfonce_enabled",
                    action="store_false")
     p.set_defaults(synfonce_enabled=True)
-    p.add_argument("--negative-sampler", default="knn",
-                   choices=["knn", "relational_invalid", "synthetic_relational"],
-                   help="Conditional-negative sampler. 'knn' (default) uses "
-                        "the asset's KNN tables (preserved baseline); "
-                        "'relational_invalid' draws negatives that break the "
-                        "synergy relation with the anchor; "
-                        "'synthetic_relational' constructs synthetic pairs "
-                        "with every marginal feature pinned to the anchor and "
-                        "only the synergy-constitutive feature varying.")
-    p.add_argument("--synthetic-directions", default="both",
-                   choices=["mod1", "mod2", "both"],
-                   help="Only used when --negative-sampler="
-                        "synthetic_relational. 'both' (default) builds "
-                        "(num_vals - 1) negatives in each direction.")
-    p.add_argument("--disable-base-loss", dest="disable_base_loss",
-                   action="store_true",
-                   help="If set, set base-loss weight to 0 (SynfoNCE-only "
-                        "training; the base-loss mask-config forward is "
-                        "skipped entirely).")
-    p.set_defaults(disable_base_loss=False)
 
     # Probing
     p.add_argument("--probe-every", type=int, default=5)
@@ -101,6 +81,20 @@ def parse_args() -> argparse.Namespace:
                    choices=["bf16", "fp16", "off"])
     p.add_argument("--no-amp", dest="amp", action="store_false")
     p.set_defaults(amp=True)
+
+    # Distributed (optional; the env vars from torchrun/srun are also
+    # honoured but ``cfg.distributed`` controls whether to actually wire
+    # DDP).  ``--batch-size`` always denotes the **global** batch size.
+    p.add_argument("--distributed", dest="distributed",
+                   action="store_true",
+                   help="Enable DDP when launched under torchrun/srun.")
+    p.add_argument("--no-sync-bn", dest="sync_bn", action="store_false",
+                   help="Disable SyncBatchNorm conversion in DDP mode.")
+    p.add_argument("--no-ddp-find-unused", dest="ddp_find_unused_parameters",
+                   action="store_false",
+                   help="Disable DDP find_unused_parameters.")
+    p.set_defaults(distributed=False, sync_bn=True,
+                   ddp_find_unused_parameters=True)
 
     p.add_argument("--save-model", action="store_true")
     p.add_argument("--log-every", type=int, default=50)
@@ -144,20 +138,25 @@ def main() -> None:
     cfg.lambda_syn_start = args.lambda_syn_start
     cfg.synfonce_temperature = args.synfonce_temperature
     cfg.k_step = args.k_step
-    cfg.negative_sampler = args.negative_sampler
-    cfg.synthetic_directions = args.synthetic_directions
-    cfg.disable_base_loss = bool(args.disable_base_loss)
     cfg.probe_every = args.probe_every
     cfg.probe_C = args.probe_c
     cfg.probe_max_iter = args.probe_max_iter
     cfg.amp = args.amp
     cfg.amp_dtype = args.amp_dtype
+    cfg.distributed = bool(args.distributed)
+    cfg.sync_bn = bool(args.sync_bn)
+    cfg.ddp_find_unused_parameters = bool(args.ddp_find_unused_parameters)
     cfg.save_model = args.save_model
     cfg.log_every = args.log_every
 
-    print(f"[run_train] config = {json.dumps(asdict(cfg), default=str, indent=2)}")
+    # Only rank 0 prints the config (under DDP every rank would print
+    # otherwise) to keep the log readable.
+    from trifeatures_fast.distributed import is_main_process
+    if is_main_process():
+        print(f"[run_train] config = {json.dumps(asdict(cfg), default=str, indent=2)}")
     scores = train(cfg)
-    print(f"[run_train] final scores = {json.dumps(scores, default=str)}")
+    if is_main_process():
+        print(f"[run_train] final scores = {json.dumps(scores, default=str)}")
 
 
 if __name__ == "__main__":

@@ -21,7 +21,16 @@ import torch.nn.functional as F
 
 
 class InfMaskingLoss(nn.Module):
-    """Single-GPU InfMasking loss.
+    """InfMasking loss with optional DDP all-gather.
+
+    When ``gather_distributed=False`` (default) the math is single-process
+    and matches upstream bit-for-bit on one rank.  When
+    ``gather_distributed=True`` and a process group is active, the
+    per-mask-config embeddings *and* the per-modality mask-view outputs
+    are gathered across ranks before the contrastive math, exactly
+    mirroring ``InfMasking/losses/infmasking_loss.py``'s
+    ``all_gather_batch_with_grad`` calls on ``z1 + z2`` and
+    ``mask_out1 + mask_out2``.
 
     Inputs (``outputs`` dict) mirror ``InfMasking/losses/infmasking_loss.py``:
         ``aug1_embed``, ``aug2_embed``: lists of ``M`` ``(B, D)`` tensors per view.
@@ -31,11 +40,13 @@ class InfMaskingLoss(nn.Module):
         ``epoch``, ``max_epochs``: ints driving the ``ratio`` schedule.
     """
 
-    def __init__(self, temperature: float = 0.1, mask_lambda: float = 1.0) -> None:
+    def __init__(self, temperature: float = 0.1, mask_lambda: float = 1.0,
+                 gather_distributed: bool = False) -> None:
         super().__init__()
         self.temperature = float(temperature)
         self.mask_lambda = float(mask_lambda)
         self.INF = 1.0e8  # match upstream sentinel
+        self.gather_distributed = bool(gather_distributed)
 
     # ------------------------------------------------------------------
     # Building blocks (verbatim math from upstream).
@@ -131,6 +142,15 @@ class InfMaskingLoss(nn.Module):
         z2 = [F.normalize(z, p=2, dim=-1) for z in z2]
         mask_out1 = [F.normalize(m, p=2, dim=-1) for m in mask_out1]
         mask_out2 = [F.normalize(m, p=2, dim=-1) for m in mask_out2]
+
+        if self.gather_distributed:
+            from trifeatures_fast.distributed import all_gather_with_grad
+            merged_z = all_gather_with_grad(z1 + z2)
+            z1, z2 = merged_z[:n_emb], merged_z[n_emb:]
+            num_mask = len(mask_out1)
+            merged_m = all_gather_with_grad(mask_out1 + mask_out2)
+            mask_out1 = merged_m[:num_mask]
+            mask_out2 = merged_m[num_mask:]
 
         ratio = self.mask_lambda * ((epoch + 1) * 1.0 / max(max_epochs, 1))
         loss_terms: List[torch.Tensor] = []

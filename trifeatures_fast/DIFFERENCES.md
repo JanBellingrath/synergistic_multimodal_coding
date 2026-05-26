@@ -15,9 +15,10 @@ The split is:
   via `make_repro_config()`.  Each row gives the parameter, the upstream
   setting, our fast-profile default, and the rationale.
 * **PART C — ARCHITECTURAL DEVIATIONS.**  Where the implementation is
-  structurally different from upstream (e.g. single-GPU PyTorch instead of
-  Lightning DDP) but where, given the same parameters, the math is still
-  identical.  These are pure engineering changes, not modeling changes.
+  structurally different from upstream (e.g. plain PyTorch instead of
+  Lightning, optional rather than mandatory DDP) but where, given the
+  same parameters, the math is still identical.  These are pure
+  engineering changes, not modeling changes.
 
 Two complementary tables also live in the appendix:
 
@@ -86,7 +87,11 @@ port to ≤ `1e-5` relative tolerance.
     both directions; identical helper as `CoMMLoss.infonce`).
   - Mean of all loss terms is `loss`.
 * **What was DELETED from upstream's InfMaskingLoss.**
-  - DDP `all_gather_batch_with_grad`.
+  - DDP `all_gather_batch_with_grad` was previously deleted; it is now
+    re-introduced as an *optional* gather behind a ``gather_distributed``
+    flag on the loss, off by default.  When DDP is active (see PART C
+    row 12), ``train()`` constructs the loss with ``gather_distributed=True``
+    so the math is bit-for-bit identical to upstream.
   - `cross=True` branch (`cross=False` is the only path used in any
     Trifeatures config or run script).
   - `penalty` / `entropy_gradeint` branch (no Trifeatures config uses it).
@@ -290,7 +295,7 @@ global default generator).
 | `proj_hidden` | 512 | 256 | Same shape; halved |
 | `proj_out`    | 256 | 128 | Same shape; halved |
 | Hidden layers | 2 (`Linear -> BN -> ReLU -> Linear -> BN -> ReLU -> Linear`) | 2 (same shape) | Same |
-| BatchNorm     | `nn.SyncBatchNorm` (DDP) | `nn.BatchNorm1d` | Functionally identical on a single rank |
+| BatchNorm     | `nn.SyncBatchNorm` (DDP) | `nn.BatchNorm1d` by default; converted to `SyncBatchNorm` when DDP is active and `cfg.sync_bn=True` | Functionally identical on a single rank; matches upstream exactly under DDP |
 
 `SyncBatchNorm` reduces to `BatchNorm1d` when `world_size == 1` because
 the all-reduce of running stats is over a single rank.  Replacing one
@@ -336,7 +341,7 @@ scale=(0.08, 1.0) + RandomApply(ColorJitter(0.4, 0.4, 0.4, 0.1), p=0.8)
 | Optimizer       | AdamW with `set_weight_decay_per_param` | same | Identity A.8 |
 | LR scheduler    | `LinearWarmupCosineAnnealingLR` *if* config sets `lr_scheduler` (default Trifeatures yaml does not) | None | Trifeatures default has no scheduler, so this is the same |
 | `epochs`        | 100         | 50          | Halved for fast iteration; this is just an outer-loop choice |
-| `batch_size`    | 64 per rank × 4 ranks = effective 256 | 256 (single GPU) | Same effective batch size |
+| `batch_size`    | 64 per rank × 4 ranks = effective 256 | 256 by default (single GPU); under optional DDP the same flag denotes the **global** batch, split as ``batch_size // world_size`` per rank | Same effective batch size |
 | `temperature`        | 0.1          | 0.1          | Same |
 | `mask_lambda`       | 1.0          | 1.0          | Same |
 | `lambda_syn`        | config-dependent (typical 0.05-0.5) | 0.1          | Same default |
@@ -370,7 +375,7 @@ runtime layout.
 | Config | Hydra (YAML + override CLI) | `@dataclass TrainConfig` with `dataclasses.asdict` serialisation + JSON dump per run |
 | Logging | `TensorBoardLogger` + optional `WandbLogger` + `LinearProbingCallback` | JSONL `metrics.jsonl` per run + CSV `sweep_summary.csv` |
 | Checkpointing | `ModelCheckpoint` (top-1 by `acc1`) | optional `model.pt` (off by default) |
-| Distribution | `strategy="ddp"`, `devices="auto"` (typically 4 GPUs) | single GPU |
+| Distribution | `strategy="ddp"`, `devices="auto"` (typically 4 GPUs) | single GPU **by default**; optional DDP via ``cfg.distributed=True`` + ``torchrun``/``srun``. See ``trifeatures_fast/distributed.py`` and ``slurm/ablation_ddp.sbatch`` |
 | Early stopping | `EarlyStopping(monitor=acc1_synergy)` | none (run to fixed epoch count) |
 
 This deletes ~60% of the upstream LOC and avoids ~1 s of Lightning
@@ -526,7 +531,7 @@ Where each upstream concept now lives.
 | `synfonce/train_conditioner.py` | conditioner training | `trifeatures_fast/conditioner.py::TrifeaturesSupervisedCNN` + `scripts/train_conditioner.py` |
 | `synfonce/preprocess.py` | KNN-asset preprocess | `trifeatures_fast/preprocess.py::build_synfonce_assets` |
 | `utils.py::set_weight_decay_per_param` | optimiser param-group split | `trifeatures_fast/train.py::_param_groups_for_optimizer` |
-| `utils.py::all_gather_batch_with_grad` | DDP all-gather | (deleted; identity on a single process) |
+| `utils.py::all_gather_batch_with_grad` | DDP all-gather | `trifeatures_fast/distributed.py::all_gather_with_grad` (no-op when world_size==1) |
 | `evaluation/linear_probe.py` | linear probing | `trifeatures_fast/probe.py::run_probes` |
 | `main_trifeatures.py` (Hydra entry point) | run a single training | `scripts/run_train.py` |
 | `slurm/ablation_*.sbatch` | sweep submission | `slurm/sweep_fast.sbatch` (and `scripts/run_sweep.py`) |
@@ -559,9 +564,12 @@ Where each upstream concept now lives.
   are knobs.  Defaults are *fast* (SmallCNN @ 64); `make_repro_config()`
   flips them all to the *upstream* values.
 
-* **Framework is replaced.**  Lightning + Hydra + DDP +
-  Wandb-online → single-file PyTorch + dataclass + JSONL.  No math
-  consequence; ~60% less framework overhead.
+* **Framework is replaced.**  Lightning + Hydra +
+  Wandb-online → single-file PyTorch + dataclass + JSONL.  DDP becomes
+  *optional* (default off) via ``trifeatures_fast/distributed.py``; when
+  enabled, the math matches upstream bit-for-bit (gathered base loss,
+  rank-local SynfoNCE).  No math consequence on single GPU; ~60% less
+  framework overhead.
 
 * **One numerical-stability fix.**  SynfoNCE `_NEG_INF` is now
   `torch.finfo(dtype).min` to survive bf16-emulated-as-fp16 autocast

@@ -26,15 +26,21 @@ import torch.nn.functional as F
 class CoMMLoss(nn.Module):
     """Port of upstream ``CoMMLoss``.
 
-    No DDP ``all_gather_batch_with_grad`` (single-process).  The math reduces
-    bit-for-bit to the upstream loss when ``world_size == 1``.
+    When ``gather_distributed=False`` (default) runs identically to the
+    single-process upstream math.  When ``gather_distributed=True`` and a
+    process group is active, the per-mask-config embeddings are gathered
+    across ranks before the contrastive matrices are built, exactly
+    mirroring ``InfMasking/losses/comm_loss.py`` which calls
+    ``all_gather_batch_with_grad(z1 + z2)``.
     """
 
-    def __init__(self, temperature: float = 0.1, weights=None) -> None:
+    def __init__(self, temperature: float = 0.1, weights=None,
+                 gather_distributed: bool = False) -> None:
         super().__init__()
         self.temperature = float(temperature)
         self.weights = weights
         self.INF = 1.0e8
+        self.gather_distributed = bool(gather_distributed)
 
     def infonce(self, z1: torch.Tensor, z2: torch.Tensor):
         """SimCLR-style symmetric InfoNCE between two (N, D) embeddings.
@@ -75,6 +81,11 @@ class CoMMLoss(nn.Module):
 
         z1 = [F.normalize(z, p=2, dim=-1) for z in z1]
         z2 = [F.normalize(z, p=2, dim=-1) for z in z2]
+
+        if self.gather_distributed:
+            from trifeatures_fast.distributed import all_gather_with_grad
+            merged = all_gather_with_grad(z1 + z2)
+            z1, z2 = merged[:n_emb], merged[n_emb:]
 
         loss_terms = []
         acc_terms = []

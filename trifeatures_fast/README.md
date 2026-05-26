@@ -11,7 +11,7 @@ SynfoNCE losses, lambda warmup, conditional candidate-set semantics) but:
 - swaps the encoder for a small CNN (~700k params, 64x64),
 - preloads all 3000 PNGs on the GPU as one tensor,
 - reduces `num_mask` from 6 to 2 and samples `K_step` of 8 from a K=64 pool,
-- drops Lightning / Hydra / DDP / Wandb-online,
+- drops Lightning / Hydra / Wandb-online (DDP is optional, default off; see "Multi-GPU"),
 - replaces the SGD logistic-regression probe with `sklearn` liblinear LR
   (closed-form-quick).
 
@@ -37,7 +37,8 @@ trifeatures_fast/    -- the python package
   preprocess.py      -- build U_d + KNN tables -> .pt asset
   probe.py           -- liblinear logreg probes (share / unique{1,2} / synergy)
   configs.py         -- @dataclass configs
-  train.py           -- single-GPU training loop
+  train.py           -- training loop (single-GPU by default; optional DDP)
+  distributed.py     -- optional DDP helpers (init, gather-with-grad, rank)
   sweep.py           -- in-process sweep
 scripts/             -- CLI entry points (train conditioner / preprocess / train / sweep)
 slurm/               -- CALMIP-Olympe sbatch files
@@ -68,30 +69,37 @@ python scripts/run_sweep.py \
     --out /tmpdir/$USER/results/trifeatures_fast/sweep_v0
 ```
 
-### SynfoNCE negative sampler
+## Multi-GPU (optional)
 
-`scripts/run_train.py` and `TrainConfig` expose a `--negative-sampler` flag
-with two values:
+Single-GPU is the default and the math is unchanged from earlier
+versions of this repo.  When you have multiple GPUs available
+(``torchrun --nproc-per-node=N`` or ``srun --ntasks=N``), pass
+``--distributed`` and ``train()`` will:
 
-* `knn` (default): the preserved upstream sampler. Negatives come from the
-  conditioner-space KNN tables stored in the asset.
-* `relational_invalid`: negatives are sampled from the per-anchor pool of
-  pair indices whose synergy attribute on the opposite side **breaks** the
-  deterministic synergy relation `f` (so `r(x_c, x_o^-) = 0`, while
-  positives keep `r(x_c, x_o^+) = 1`). This is the minimal rule-breaking
-  sampler from the SynfoNCE spec; it ignores the asset's KNN tables and
-  only requires `idx_pairs` + `correlated_feature_pairs`.
+* initialise an NCCL process group, pin each rank to its own GPU;
+* wrap the model in ``DistributedDataParallel`` (with optional
+  ``SyncBatchNorm``);
+* shard each epoch's anchor permutation across ranks (no overlap);
+* tell ``CoMMLoss`` / ``InfMaskingLoss`` to ``all_gather`` embeddings
+  across ranks before the contrastive math — bit-for-bit identical to
+  upstream ``InfMasking/losses/{comm,infmasking}_loss.py``;
+* keep ``SynfoNCELoss`` rank-local (matches upstream
+  ``synfonce/README.md``);
+* run probing and CSV / JSON writes on rank 0 only.
 
-The same flag was also added to the upstream `InfMasking/synfonce/` package
-(`SynfoNCECollator(negative_sampler=...)` and
-`TrifeaturesSynfoNCEDataModule(negative_sampler=...)`); see
-[`../InfMasking/synfonce/README.md`](../InfMasking/synfonce/README.md).
+The ``--batch-size`` flag always denotes the **global** batch.  Per-rank
+batch is ``batch_size // world_size``.
 
-A structural test
-(`tests/test_relational_invalid_sampler.py`) verifies on a synthetic
-dataset that every contrast set contains rule-valid positives and
-rule-invalid negatives. The same assertion runs once on the first
-SynfoNCE training step.
+Example (4 GPUs on one Volta node, sbatch wrapper provided):
+
+```bash
+sbatch --export=CELLS="L4_img128 L5_img224 repro_alexnet",BATCH_SIZE=128 \
+       slurm/ablation_ddp.sbatch
+```
+
+Internally the sbatch launches one Python process per GPU via ``srun``,
+exporting ``RANK``, ``LOCAL_RANK``, and ``WORLD_SIZE`` from the Slurm
+environment.
 
 ## CALMIP / Olympe
 
