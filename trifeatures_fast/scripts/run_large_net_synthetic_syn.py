@@ -56,7 +56,26 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seeds", nargs="+", type=int, default=[42])
     p.add_argument("--temperature", type=float, default=0.1)
     p.add_argument("--probe-every", type=int, default=5)
+    p.add_argument(
+        "--skip-existing", action="store_true",
+        help="Skip runs whose ``<log_dir>/<run_name>/final.json`` already exists.",
+    )
+    p.add_argument(
+        "--append-summary", action="store_true",
+        help="Append to ``--out`` instead of overwriting (for resume jobs).",
+    )
+    p.add_argument(
+        "--no-pin-marginals", dest="synthetic_pin_marginals",
+        action="store_false",
+        help="Allow marginal features on the varying side to vary uniformly "
+             "(``synthetic_pin_marginals=False``). Default: pinned marginals.",
+    )
+    p.set_defaults(synthetic_pin_marginals=True)
     return p.parse_args()
+
+
+def _run_is_complete(log_dir: str, run_name: str) -> bool:
+    return os.path.isfile(os.path.join(log_dir, run_name, "final.json"))
 
 
 def _make_cfg(
@@ -70,6 +89,7 @@ def _make_cfg(
     lambda_syn: float,
     temperature: float,
     probe_every: int,
+    synthetic_pin_marginals: bool,
 ) -> TrainConfig:
     cfg = TrainConfig()
     cfg.root = root
@@ -90,6 +110,7 @@ def _make_cfg(
     cfg.synfonce_enabled = True
     cfg.negative_sampler = "synthetic_relational"
     cfg.synthetic_directions = "both"
+    cfg.synthetic_pin_marginals = bool(synthetic_pin_marginals)
     cfg.disable_base_loss = False
     cfg.asset_path = None
     cfg.lambda_syn = float(lambda_syn)
@@ -105,8 +126,11 @@ def _build_configs(args: argparse.Namespace) -> List[TrainConfig]:
     for lam in args.lambdas:
         for seed in args.seeds:
             lam_s = f"{lam:g}".replace(".", "p")
+            name = f"L2_syn_lam{lam_s}_s{seed}"
+            if not args.synthetic_pin_marginals:
+                name += "_nomargpin"
             cfgs.append(_make_cfg(
-                f"L2_syn_lam{lam_s}_s{seed}",
+                name,
                 root=root,
                 log_dir=args.log_dir,
                 seed=seed,
@@ -115,6 +139,7 @@ def _build_configs(args: argparse.Namespace) -> List[TrainConfig]:
                 lambda_syn=lam,
                 temperature=args.temperature,
                 probe_every=args.probe_every,
+                synthetic_pin_marginals=args.synthetic_pin_marginals,
             ))
     return cfgs
 
@@ -124,15 +149,27 @@ def main() -> int:
     os.makedirs(args.log_dir, exist_ok=True)
     os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 
-    cfgs = _build_configs(args)
+    all_cfgs = _build_configs(args)
+    if args.skip_existing:
+        cfgs = [c for c in all_cfgs
+                if not _run_is_complete(args.log_dir, c.run_name)]
+        skipped = [c.run_name for c in all_cfgs if c not in cfgs]
+        if skipped:
+            print(f"[large_net_synthetic_syn] skipping {len(skipped)} complete: {skipped}")
+    else:
+        cfgs = all_cfgs
+
     t0 = time.time()
     records: List[Dict[str, Any]] = []
-    print(f"[large_net_synthetic_syn] {len(cfgs)} configs")
+    print(f"[large_net_synthetic_syn] {len(cfgs)} to run ({len(all_cfgs)} planned)")
     print(f"  capacity={UPSTREAM_CAPACITY}")
     print(f"  sampler=synthetic_relational (no KNN)")
-    print(f"  lambdas={args.lambdas}  seeds={args.seeds}  epochs={args.epochs}")
+    print(f"  pin_marginals={args.synthetic_pin_marginals}")
+    print(f"  lambdas={args.lambdas}  seeds={args.seeds}  epochs={args.epochs}  "
+          f"batch={args.batch_size}")
 
-    with open(args.out, "w", buffering=1) as fp:
+    summary_mode = "a" if args.append_summary else "w"
+    with open(args.out, summary_mode, buffering=1) as fp:
         for i, cfg in enumerate(cfgs):
             tag = (f"#{i + 1:03d}/{len(cfgs)} {cfg.run_name} "
                    f"lam={cfg.lambda_syn} seed={cfg.seed} "

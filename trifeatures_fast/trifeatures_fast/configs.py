@@ -128,6 +128,18 @@ class TrainConfig:
     # anchor (mod1-cond + mod2-cond). ``"mod1"`` only varies mod2, ``"mod2"``
     # only varies mod1.
     synthetic_directions: str = "both"
+    # Sub-mode for ``synthetic_relational``: whether to pin the
+    # non-conditioning side's marginal attributes (shape + the other
+    # synergy attribute) to the anchor's values. True (default) is the
+    # original behaviour validated by ``test_synthetic_relational_sampler.py``
+    # -- every marginal except the synergy-constitutive feature on the
+    # varying side is byte-identical to the anchor. False relaxes this:
+    # the varying side's marginal attributes are sampled uniformly across
+    # the dataset, with one negative per "wrong" synergy value on that
+    # side (so the pool size is unchanged). False negatives are still
+    # excluded by construction (the relation-required synergy value on
+    # the varying side is never sampled), so positives remain unique.
+    synthetic_pin_marginals: bool = True
     # If True, set the base-loss contribution to total to zero (SynfoNCE-only
     # training). The base loss is still computed when reachable (it touches
     # the same parameters), but its mask-config forward is skipped entirely
@@ -152,6 +164,29 @@ class TrainConfig:
     amp: bool = True
     amp_dtype: str = "bf16"   # "bf16", "fp16", or "off"
     device: str = "cuda"
+
+    # ----- pretrained unimodal encoder (frozen multimodal training) -----
+    # When ``pretrained_encoder_path`` is set, the encoder weights at that
+    # path (saved by :mod:`trifeatures_fast.pretrain_encoder`) are loaded
+    # into both modality slots; the patch adapter, fusion transformer,
+    # projection head, and any critic remain freshly initialised + trainable.
+    #
+    # ``share_encoder``: when True, mod1 and mod2 point to the SAME nn.Module
+    # instance (typical for the supervised-CE pretrained backbone, where
+    # "modality" is just an input slot).
+    # ``freeze_encoder``: when True, the encoder parameters are
+    # ``requires_grad=False`` and the module is forced into ``eval()`` mode
+    # for the entire run.
+    # ``latent_cache_path``: when set, every encoder forward at training
+    # time is replaced by a lookup into this cache (built once via
+    # ``scripts/build_latent_cache.py``). Requires
+    # ``pretrained_encoder_path`` and is most efficient under the
+    # ``synthetic_relational`` sampler where many pool positions share the
+    # same image index.
+    pretrained_encoder_path: Optional[str] = None
+    share_encoder: bool = False
+    freeze_encoder: bool = False
+    latent_cache_path: Optional[str] = None
 
     # ----- logging -----
     log_every: int = 50

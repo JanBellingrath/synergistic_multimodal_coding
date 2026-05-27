@@ -918,6 +918,22 @@ class SyntheticRelationalCandidateBuilder:
             * ``"mod2"``: only mod2-cond negatives.
             * ``"both"``: both kinds (default; gives ``2 * (num_vals - 1)``
               negatives per anchor and the strongest signal).
+        pin_marginals: If True (default, the original behaviour), the
+            non-conditioning side's marginal attributes
+            (``share_attr`` and ``synergy_attr[0]`` for mod1-cond,
+             ``share_attr`` and ``synergy_attr[1]`` for mod2-cond) are
+            byte-pinned to the anchor's values; only the
+            synergy-constitutive attribute on the varying side changes,
+            with one negative per "wrong" synergy value. If False, those
+            marginals are allowed to vary uniformly across the dataset:
+            for each ``c != f(t1_a)`` (mod1-cond) the mod2 negative image
+            is drawn uniformly from all images with that color, regardless
+            of shape and texture (and symmetrically for mod2-cond). The
+            number of negatives per anchor per direction stays the same
+            (``num_vals - 1``), only the marginal-pinning constraint is
+            lifted. False negatives (negatives whose synergy attribute on
+            the varying side equals the relation-required value) are still
+            excluded by construction, so positives remain unique.
         seed: Optional seed for the internal ``numpy`` rng (instance pick
             per step).
     """
@@ -930,6 +946,7 @@ class SyntheticRelationalCandidateBuilder:
         synergy_attr: Tuple[str, str] = ("texture", "color"),
         share_attr: str = "shape",
         directions: str = "both",
+        pin_marginals: bool = True,
         seed: Optional[int] = None,
     ) -> None:
         if directions not in ("mod1", "mod2", "both"):
@@ -943,6 +960,7 @@ class SyntheticRelationalCandidateBuilder:
         self.synergy_attr = tuple(synergy_attr)
         self.share_attr = str(share_attr)
         self.directions = directions
+        self.pin_marginals = bool(pin_marginals)
 
         self._syn0_col = ATTR_TO_ID[synergy_attr[0]]
         self._syn1_col = ATTR_TO_ID[synergy_attr[1]]
@@ -973,92 +991,119 @@ class SyntheticRelationalCandidateBuilder:
 
         self._mod1_neg_per_pair: List[Dict[int, np.ndarray]] = []
         self._mod2_neg_per_pair: List[Dict[int, np.ndarray]] = []
+        # Global per-synergy-value image-index lookups, used by the
+        # unpinned-marginals path (``pin_marginals=False``). Each entry maps
+        # a synergy-attribute value to all image indices in the dataset that
+        # carry that value, regardless of shape / other-synergy-attribute.
+        # Cheap to materialise (typically 10 keys, ~300 ints each on
+        # Trifeatures), so we always build it when needed.
+        self._images_by_syn1: Dict[int, np.ndarray] = {}
+        self._images_by_syn0: Dict[int, np.ndarray] = {}
+        if not self.pin_marginals:
+            syn1_col = self.img_attrs[:, self._syn1_col]
+            syn0_col_vec = self.img_attrs[:, self._syn0_col]
+            for v in self._syn1_vals:
+                arr = np.nonzero(syn1_col == v)[0].astype(np.int64)
+                if arr.size == 0:
+                    raise RuntimeError(
+                        f"SyntheticRelationalCandidateBuilder(pin_marginals=False): "
+                        f"no image in the dataset has {synergy_attr[1]}={v}.")
+                self._images_by_syn1[v] = arr
+            for v in self._syn0_vals:
+                arr = np.nonzero(syn0_col_vec == v)[0].astype(np.int64)
+                if arr.size == 0:
+                    raise RuntimeError(
+                        f"SyntheticRelationalCandidateBuilder(pin_marginals=False): "
+                        f"no image in the dataset has {synergy_attr[0]}={v}.")
+                self._images_by_syn0[v] = arr
+
         missing_mod1 = 0   # (s, c, t) tuples missing for mod1-cond direction
         missing_mod2 = 0
         empty_mod1_anchors: List[int] = []
         empty_mod2_anchors: List[int] = []
-        for i in range(N):
-            s_i = int(attrs_mod1[i, self._share_col])
-            c1_i = int(attrs_mod1[i, self._syn1_col])
-            t1_i = int(attrs_mod1[i, self._syn0_col])
-            c2_i = int(attrs_mod2[i, self._syn1_col])
-            t2_i = int(attrs_mod2[i, self._syn0_col])
-            forbidden_c = self._f_map[t1_i]
-            forbidden_t = t1_i
+        if self.pin_marginals:
+            for i in range(N):
+                s_i = int(attrs_mod1[i, self._share_col])
+                c1_i = int(attrs_mod1[i, self._syn1_col])
+                t1_i = int(attrs_mod1[i, self._syn0_col])
+                c2_i = int(attrs_mod2[i, self._syn1_col])
+                t2_i = int(attrs_mod2[i, self._syn0_col])
+                forbidden_c = self._f_map[t1_i]
+                forbidden_t = t1_i
 
-            mod1_dict: Dict[int, np.ndarray] = {}
-            if directions in ("mod1", "both"):
-                # mod2-side candidates: attrs (s_i, c, t2_i) for c != f(t1_i).
-                for c in self._syn1_vals:
-                    if c == forbidden_c:
-                        continue
-                    attr_tuple = [0, 0, 0]
-                    attr_tuple[self._share_col] = s_i
-                    attr_tuple[self._syn1_col] = c
-                    attr_tuple[self._syn0_col] = t2_i
-                    lk = (attr_tuple[0], attr_tuple[1], attr_tuple[2])
-                    arr = self._idx_by_attr.get(lk)
-                    if arr is None or arr.size == 0:
-                        missing_mod1 += 1
-                    else:
-                        mod1_dict[c] = arr
-                if not mod1_dict:
-                    empty_mod1_anchors.append(i)
-            self._mod1_neg_per_pair.append(mod1_dict)
+                mod1_dict: Dict[int, np.ndarray] = {}
+                if directions in ("mod1", "both"):
+                    # mod2-side candidates: attrs (s_i, c, t2_i) for c != f(t1_i).
+                    for c in self._syn1_vals:
+                        if c == forbidden_c:
+                            continue
+                        attr_tuple = [0, 0, 0]
+                        attr_tuple[self._share_col] = s_i
+                        attr_tuple[self._syn1_col] = c
+                        attr_tuple[self._syn0_col] = t2_i
+                        lk = (attr_tuple[0], attr_tuple[1], attr_tuple[2])
+                        arr = self._idx_by_attr.get(lk)
+                        if arr is None or arr.size == 0:
+                            missing_mod1 += 1
+                        else:
+                            mod1_dict[c] = arr
+                    if not mod1_dict:
+                        empty_mod1_anchors.append(i)
+                self._mod1_neg_per_pair.append(mod1_dict)
 
-            mod2_dict: Dict[int, np.ndarray] = {}
-            if directions in ("mod2", "both"):
-                for t in self._syn0_vals:
-                    if t == forbidden_t:
-                        continue
-                    attr_tuple = [0, 0, 0]
-                    attr_tuple[self._share_col] = s_i
-                    attr_tuple[self._syn1_col] = c1_i
-                    attr_tuple[self._syn0_col] = t
-                    lk = (attr_tuple[0], attr_tuple[1], attr_tuple[2])
-                    arr = self._idx_by_attr.get(lk)
-                    if arr is None or arr.size == 0:
-                        missing_mod2 += 1
-                    else:
-                        mod2_dict[t] = arr
-                if not mod2_dict:
-                    empty_mod2_anchors.append(i)
-            self._mod2_neg_per_pair.append(mod2_dict)
+                mod2_dict: Dict[int, np.ndarray] = {}
+                if directions in ("mod2", "both"):
+                    for t in self._syn0_vals:
+                        if t == forbidden_t:
+                            continue
+                        attr_tuple = [0, 0, 0]
+                        attr_tuple[self._share_col] = s_i
+                        attr_tuple[self._syn1_col] = c1_i
+                        attr_tuple[self._syn0_col] = t
+                        lk = (attr_tuple[0], attr_tuple[1], attr_tuple[2])
+                        arr = self._idx_by_attr.get(lk)
+                        if arr is None or arr.size == 0:
+                            missing_mod2 += 1
+                        else:
+                            mod2_dict[t] = arr
+                    if not mod2_dict:
+                        empty_mod2_anchors.append(i)
+                self._mod2_neg_per_pair.append(mod2_dict)
 
-        # The Trifeatures dataset enumerates only a subset of all
-        # (shape, color, texture) combinations (~80%): some required tuples
-        # for the pinned-marginal negatives simply don't exist. We *skip*
-        # those rather than fail, and report coverage. We DO fail if some
-        # anchor has zero available negatives in a needed direction (an
-        # empty contrast set is unrecoverable).
-        if empty_mod1_anchors:
-            raise RuntimeError(
-                f"SyntheticRelationalCandidateBuilder: {len(empty_mod1_anchors)} "
-                f"anchors have ZERO mod1-cond negative candidates (no image "
-                f"with attrs (shape_a, c, texture_a) exists for any "
-                f"c != f(t1_a)). Try directions='mod2' or relax pinning."
-            )
-        if empty_mod2_anchors:
-            raise RuntimeError(
-                f"SyntheticRelationalCandidateBuilder: {len(empty_mod2_anchors)} "
-                f"anchors have ZERO mod2-cond negative candidates. Try "
-                f"directions='mod1' or relax pinning."
-            )
-        # Coverage report (info only).
-        total_required_mod1 = (
-            N * (len(self._syn1_vals) - 1) if directions in ("mod1", "both") else 0)
-        total_required_mod2 = (
-            N * (len(self._syn0_vals) - 1) if directions in ("mod2", "both") else 0)
-        if missing_mod1 or missing_mod2:
-            print(
-                f"[SyntheticRelationalCandidateBuilder] coverage: "
-                f"mod1-cond {total_required_mod1 - missing_mod1}/"
-                f"{total_required_mod1} pinned-marginal negatives available "
-                f"({missing_mod1} missing); mod2-cond "
-                f"{total_required_mod2 - missing_mod2}/{total_required_mod2} "
-                f"({missing_mod2} missing). Missing tuples are skipped per "
-                f"anchor; per-anchor negative counts vary slightly."
-            )
+            # The Trifeatures dataset enumerates only a subset of all
+            # (shape, color, texture) combinations (~80%): some required tuples
+            # for the pinned-marginal negatives simply don't exist. We *skip*
+            # those rather than fail, and report coverage. We DO fail if some
+            # anchor has zero available negatives in a needed direction (an
+            # empty contrast set is unrecoverable).
+            if empty_mod1_anchors:
+                raise RuntimeError(
+                    f"SyntheticRelationalCandidateBuilder: {len(empty_mod1_anchors)} "
+                    f"anchors have ZERO mod1-cond negative candidates (no image "
+                    f"with attrs (shape_a, c, texture_a) exists for any "
+                    f"c != f(t1_a)). Try directions='mod2' or relax pinning."
+                )
+            if empty_mod2_anchors:
+                raise RuntimeError(
+                    f"SyntheticRelationalCandidateBuilder: {len(empty_mod2_anchors)} "
+                    f"anchors have ZERO mod2-cond negative candidates. Try "
+                    f"directions='mod1' or relax pinning."
+                )
+            # Coverage report (info only).
+            total_required_mod1 = (
+                N * (len(self._syn1_vals) - 1) if directions in ("mod1", "both") else 0)
+            total_required_mod2 = (
+                N * (len(self._syn0_vals) - 1) if directions in ("mod2", "both") else 0)
+            if missing_mod1 or missing_mod2:
+                print(
+                    f"[SyntheticRelationalCandidateBuilder] coverage: "
+                    f"mod1-cond {total_required_mod1 - missing_mod1}/"
+                    f"{total_required_mod1} pinned-marginal negatives available "
+                    f"({missing_mod1} missing); mod2-cond "
+                    f"{total_required_mod2 - missing_mod2}/{total_required_mod2} "
+                    f"({missing_mod2} missing). Missing tuples are skipped per "
+                    f"anchor; per-anchor negative counts vary slightly."
+                )
 
         self._device: torch.device = torch.device("cpu")
         self._rng = np.random.default_rng(seed)
@@ -1107,30 +1152,68 @@ class SyntheticRelationalCandidateBuilder:
         if n_mod1_neg > 0:
             for b in range(B):
                 ai = int(anchor_pair_idx_cpu[b].item())
-                cand_dict = self._mod1_neg_per_pair[ai]
-                colors = sorted(cand_dict.keys())
                 base = len(pool_mod1)
-                for c in colors:
-                    arr = cand_dict[c]
-                    sel = int(arr[self._rng.integers(0, arr.size)])
-                    pool_mod1.append(int(mod1_a_idx[b]))  # mod1 stays = anchor's mod1
-                    pool_mod2.append(sel)
-                mod1_offsets.append(list(range(base, base + len(colors))))
+                if self.pin_marginals:
+                    cand_dict = self._mod1_neg_per_pair[ai]
+                    colors = sorted(cand_dict.keys())
+                    for c in colors:
+                        arr = cand_dict[c]
+                        sel = int(arr[self._rng.integers(0, arr.size)])
+                        pool_mod1.append(int(mod1_a_idx[b]))  # mod1 stays = anchor's mod1
+                        pool_mod2.append(sel)
+                    n = len(colors)
+                else:
+                    # Unpinned: mod1 still = anchor's mod1 (the conditioning
+                    # side), but mod2 marginals (shape + synergy_attr[0])
+                    # vary freely. For each c != f(t1_a) draw one image
+                    # uniformly from all images with that color.
+                    t1_a = int(self.img_attrs[int(mod1_a_idx[b]), self._syn0_col])
+                    forbidden_c = self._f_map[t1_a]
+                    n = 0
+                    for c in self._syn1_vals:
+                        if c == forbidden_c:
+                            continue
+                        arr = self._images_by_syn1[c]
+                        sel = int(arr[self._rng.integers(0, arr.size)])
+                        pool_mod1.append(int(mod1_a_idx[b]))
+                        pool_mod2.append(sel)
+                        n += 1
+                mod1_offsets.append(list(range(base, base + n)))
         else:
             mod1_offsets = [[] for _ in range(B)]
 
         if n_mod2_neg > 0:
             for b in range(B):
                 ai = int(anchor_pair_idx_cpu[b].item())
-                cand_dict = self._mod2_neg_per_pair[ai]
-                texs = sorted(cand_dict.keys())
                 base = len(pool_mod1)
-                for t in texs:
-                    arr = cand_dict[t]
-                    sel = int(arr[self._rng.integers(0, arr.size)])
-                    pool_mod1.append(sel)                       # mod1 = synthetic-alt
-                    pool_mod2.append(int(mod2_a_idx[b]))         # mod2 stays = anchor's mod2
-                mod2_offsets.append(list(range(base, base + len(texs))))
+                if self.pin_marginals:
+                    cand_dict = self._mod2_neg_per_pair[ai]
+                    texs = sorted(cand_dict.keys())
+                    for t in texs:
+                        arr = cand_dict[t]
+                        sel = int(arr[self._rng.integers(0, arr.size)])
+                        pool_mod1.append(sel)                       # mod1 = synthetic-alt
+                        pool_mod2.append(int(mod2_a_idx[b]))         # mod2 stays = anchor's mod2
+                    n = len(texs)
+                else:
+                    # Unpinned: mod2 still = anchor's mod2 (the conditioning
+                    # side), but mod1 marginals (shape + synergy_attr[1])
+                    # vary freely. For each t != t1_a (the texture that
+                    # would form a true positive with anchor's mod2 color)
+                    # draw one image uniformly from all images with that
+                    # texture.
+                    t1_a = int(self.img_attrs[int(mod1_a_idx[b]), self._syn0_col])
+                    forbidden_t = t1_a
+                    n = 0
+                    for t in self._syn0_vals:
+                        if t == forbidden_t:
+                            continue
+                        arr = self._images_by_syn0[t]
+                        sel = int(arr[self._rng.integers(0, arr.size)])
+                        pool_mod1.append(sel)
+                        pool_mod2.append(int(mod2_a_idx[b]))
+                        n += 1
+                mod2_offsets.append(list(range(base, base + n)))
         else:
             mod2_offsets = [[] for _ in range(B)]
 
@@ -1173,6 +1256,7 @@ def assert_synthetic_relational_validity(
     idx_pairs: torch.Tensor,
     synergy_attr: Tuple[str, str] = ("texture", "color"),
     share_attr: str = "shape",
+    pin_marginals: bool = True,
 ) -> None:
     """Assert the SyntheticRelationalCandidateBuilder contract on a sample.
 
@@ -1183,10 +1267,16 @@ def assert_synthetic_relational_validity(
       * for every mod1-cond candidate (``candidate_mask_mod1[b, p]`` True
         and ``p != anchor_pool_idx[b]``):
             - ``pool_image_idx_mod1[p] == anchor_mod1_idx`` (mod1 pinned)
-            - ``shape(x_p^2) == s_a`` and ``synergy_attr[0](x_p^2) == t2_a``
-              (mod2 marginals pinned)
+            - if ``pin_marginals``: ``shape(x_p^2) == s_a`` and
+              ``synergy_attr[0](x_p^2) == t2_a`` (mod2 marginals pinned)
             - ``synergy_attr[1](x_p^2) != f(t1_a)`` (relation broken)
       * for every mod2-cond candidate: symmetric.
+
+    With ``pin_marginals=False`` the marginal-pinning checks are skipped;
+    only the conditioning-side pinning and the false-negative-exclusion
+    (relation broken) checks remain. This matches the
+    ``pin_marginals=False`` mode of
+    :class:`SyntheticRelationalCandidateBuilder`.
     """
     cfp_set = {(int(a), int(b)) for a, b in correlated_feature_pairs}
     f_map = {int(a): int(b) for a, b in correlated_feature_pairs}
@@ -1236,13 +1326,14 @@ def assert_synthetic_relational_validity(
                 continue
             assert pmi1[p] == mod1_a_idx, (
                 f"anchor b={b}, mod1-cond neg p={p}: mod1 image {pmi1[p]} "
-                f"!= anchor mod1 {mod1_a_idx} (marginal NOT pinned).")
+                f"!= anchor mod1 {mod1_a_idx} (conditioning side NOT pinned).")
             neg_attr_mod2 = img_attrs[pmi2[p]]
-            assert int(neg_attr_mod2[share_col]) == s_a, (
-                f"anchor b={b}, mod1-cond neg p={p}: shape mismatch.")
-            assert int(neg_attr_mod2[syn0_col]) == t2_a, (
-                f"anchor b={b}, mod1-cond neg p={p}: mod2 synergy_attr[0] "
-                f"(texture) {int(neg_attr_mod2[syn0_col])} != anchor t2={t2_a}.")
+            if pin_marginals:
+                assert int(neg_attr_mod2[share_col]) == s_a, (
+                    f"anchor b={b}, mod1-cond neg p={p}: shape mismatch.")
+                assert int(neg_attr_mod2[syn0_col]) == t2_a, (
+                    f"anchor b={b}, mod1-cond neg p={p}: mod2 synergy_attr[0] "
+                    f"(texture) {int(neg_attr_mod2[syn0_col])} != anchor t2={t2_a}.")
             c_neg = int(neg_attr_mod2[syn1_col])
             assert c_neg != f_map[t1_a], (
                 f"anchor b={b}, mod1-cond neg p={p}: mod2 color {c_neg} "
@@ -1254,13 +1345,14 @@ def assert_synthetic_relational_validity(
                 continue
             assert pmi2[p] == mod2_a_idx, (
                 f"anchor b={b}, mod2-cond neg p={p}: mod2 image {pmi2[p]} "
-                f"!= anchor mod2 {mod2_a_idx} (marginal NOT pinned).")
+                f"!= anchor mod2 {mod2_a_idx} (conditioning side NOT pinned).")
             neg_attr_mod1 = img_attrs[pmi1[p]]
-            assert int(neg_attr_mod1[share_col]) == s_a, (
-                f"anchor b={b}, mod2-cond neg p={p}: shape mismatch.")
-            assert int(neg_attr_mod1[syn1_col]) == c1_a, (
-                f"anchor b={b}, mod2-cond neg p={p}: mod1 synergy_attr[1] "
-                f"(color) {int(neg_attr_mod1[syn1_col])} != anchor c1={c1_a}.")
+            if pin_marginals:
+                assert int(neg_attr_mod1[share_col]) == s_a, (
+                    f"anchor b={b}, mod2-cond neg p={p}: shape mismatch.")
+                assert int(neg_attr_mod1[syn1_col]) == c1_a, (
+                    f"anchor b={b}, mod2-cond neg p={p}: mod1 synergy_attr[1] "
+                    f"(color) {int(neg_attr_mod1[syn1_col])} != anchor c1={c1_a}.")
             t_neg = int(neg_attr_mod1[syn0_col])
             assert t_neg != t1_a, (
                 f"anchor b={b}, mod2-cond neg p={p}: mod1 texture {t_neg} "

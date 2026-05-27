@@ -215,9 +215,15 @@ class BimodalEncoder(nn.Module):
         projection: nn.Module,
         num_mask: int = 2,
         mask_ratio: float = 0.5,
+        freeze_encoders: bool = False,
     ) -> None:
         super().__init__()
         assert len(encoders) == len(adapters)
+        # ``encoders`` may contain the *same* nn.Module instance twice
+        # (shared-encoder case used when loading a pretrained AlexNet
+        # supervised on Trifeatures attributes).  ``nn.ModuleList`` records
+        # both list slots, but ``named_parameters`` deduplicates on
+        # parameter id, so the optimiser sees the shared params only once.
         self.encoders = nn.ModuleList(encoders)
         self.adapters = nn.ModuleList(adapters)
         self.fusion = fusion
@@ -225,6 +231,25 @@ class BimodalEncoder(nn.Module):
         self.num_modalities = len(encoders)
         self.num_mask = int(num_mask)
         self.mask_ratio = float(mask_ratio)
+        # When ``freeze_encoders=True`` the encoder backbone is treated as
+        # a fixed feature extractor: parameters have ``requires_grad=False``
+        # and the module is forced to ``eval()`` mode (so any BN/Dropout in
+        # the backbone behaves deterministically).  Calls to
+        # ``self.train(mode)`` propagate to fusion/projection but the
+        # encoder is overridden back to eval here.
+        self.freeze_encoders = bool(freeze_encoders)
+        if self.freeze_encoders:
+            for enc in self.encoders:
+                for p in enc.parameters():
+                    p.requires_grad_(False)
+                enc.eval()
+
+    def train(self, mode: bool = True):
+        super().train(mode)
+        if self.freeze_encoders:
+            for enc in self.encoders:
+                enc.eval()
+        return self
 
     @staticmethod
     def gen_all_possible_masks(n_mod: int) -> List[List[bool]]:
@@ -245,6 +270,20 @@ class BimodalEncoder(nn.Module):
         for enc, adapt, xi in zip(self.encoders, self.adapters, x):
             feats = enc(xi)             # (B, C, H, W)
             toks.append(adapt(feats))   # (B, L, D)
+        return toks
+
+    def tokens_from_features(self, feats: List[torch.Tensor]) -> List[torch.Tensor]:
+        """Run the per-modality patch adapter on *pre-computed* spatial feature maps.
+
+        Use this when the (frozen) encoder pass has been cached upstream
+        (see :class:`trifeatures_fast.latent_cache.LatentCache`): each
+        ``feats[d]`` is a ``(B, C, H, W)`` tensor matching the encoder
+        output for modality ``d``, and we only run the trainable adapter
+        + position embedding on top.
+        """
+        toks = []
+        for adapt, fi in zip(self.adapters, feats):
+            toks.append(adapt(fi))
         return toks
 
     # ------------------------------------------------------------------
@@ -333,22 +372,16 @@ class BimodalEncoder(nn.Module):
         return self.fusion.forward_unmasked(cat_toks)
 
     # ------------------------------------------------------------------
-    # Token-based entry points (used by the efficient synthetic-pair path).
-    #
-    # The standard forward() re-runs the per-modality encoder + adapter on
-    # every pool position; for ``negative_sampler='synthetic_relational'``
-    # most pool positions share their mod1 image (or their mod2 image) with
-    # the anchor, so we tokenise each *unique* image once and broadcast
-    # tokens to the pool positions via gather. The methods below let the
-    # training loop run fusion + projection on a list of pre-tokenised
-    # modalities and skip the (expensive) CNN entirely.
+    # Token-based entry points (used by the efficient synthetic-pair path
+    # and by the latent-cache path). Same return semantics as the
+    # encoder-input variants above, but skipping ``_tokens_per_modality``
+    # so the caller can supply pre-tokenised modalities directly (e.g.
+    # tokens broadcast from the dedupe-by-image step, or tokens computed
+    # from cached encoder features via ``tokens_from_features``).
     # ------------------------------------------------------------------
 
     def tokens_per_modality(self, x: List[torch.Tensor]) -> List[torch.Tensor]:
-        """Public alias of ``_tokens_per_modality``: encoder + adapter only.
-
-        Returns a list of ``(B, L_d, D)`` token tensors, one per modality.
-        """
+        """Public alias of ``_tokens_per_modality`` (encoder + adapter)."""
         return self._tokens_per_modality(x)
 
     def fuse_from_tokens(
@@ -357,11 +390,10 @@ class BimodalEncoder(nn.Module):
         mask_modalities: Optional[object] = None,
         do_masking: bool = True,
     ) -> Tuple[List[torch.Tensor], List[List[torch.Tensor]]]:
-        """Same return as ``forward()`` but skipping ``_tokens_per_modality``.
+        """Same return as :meth:`forward` but skipping tokenisation.
 
-        Use this when you've already tokenised each modality once and want
-        to feed the (possibly broadcast / re-ordered) token tensors directly
-        through the fusion transformer + projection head.
+        ``toks`` is a list of ``(B, L_d, D)`` per-modality token tensors as
+        returned by :meth:`tokens_per_modality` or :meth:`tokens_from_features`.
         """
         list_mask_mod: Optional[List[List[bool]]]
         if mask_modalities is None:
@@ -417,12 +449,28 @@ def build_default_bimodal_encoder(
     proj_hidden: int = 256,
     proj_out: int = 128,
     fusion_dropout: float = 0.0,
+    pretrained_encoder_path: Optional[str] = None,
+    share_encoder: bool = False,
+    freeze_encoder: bool = False,
 ) -> BimodalEncoder:
     """Convenience constructor for the standard config.
 
     Defaults match the *fast iteration* profile (SmallCNN @ 64).  Use
     ``make_repro_config`` and pass its fields to override these for an
     upstream-faithful run.
+
+    Pretraining hooks (orthogonal to the loss math)::
+
+        pretrained_encoder_path: load encoder weights from a checkpoint
+            saved by :func:`trifeatures_fast.pretrain_encoder.pretrain_encoder`.
+            Encoder name / kwargs are read from the checkpoint and override
+            ``encoder_name`` / ``encoder_kwargs`` arguments here.
+        share_encoder: if True, both modalities point to the SAME encoder
+            instance (typical for the supervised-CE pretrained backbone,
+            where "modality" is just an input slot).  Adapters remain
+            per-modality.
+        freeze_encoder: if True, mark all encoder parameters non-trainable
+            and force the encoder into ``eval()`` mode permanently.
     """
     from trifeatures_fast.encoder import make_encoder
     from trifeatures_fast.projection import build_projection_mlp
@@ -430,12 +478,38 @@ def build_default_bimodal_encoder(
     encoder_kwargs = dict(encoder_kwargs or {})
     encoder_kwargs.setdefault("image_size", image_size)
 
-    encs = [make_encoder(encoder_name, **encoder_kwargs) for _ in range(2)]
-    # All encoders share the same architecture; we don't share weights.
-    adapters = [PatchAdapter(enc.out_channels, embed_dim, enc.out_size) for enc in encs]
+    if pretrained_encoder_path is not None:
+        # Load once and read the canonical encoder name / kwargs from disk.
+        from trifeatures_fast.pretrain_encoder import load_pretrained_encoder
+        if share_encoder:
+            shared = load_pretrained_encoder(pretrained_encoder_path,
+                                             map_location="cpu")
+            encs = [shared, shared]
+        else:
+            enc1 = load_pretrained_encoder(pretrained_encoder_path,
+                                           map_location="cpu")
+            enc2 = load_pretrained_encoder(pretrained_encoder_path,
+                                           map_location="cpu")
+            encs = [enc1, enc2]
+    else:
+        if share_encoder:
+            shared = make_encoder(encoder_name, **encoder_kwargs)
+            encs = [shared, shared]
+        else:
+            encs = [make_encoder(encoder_name, **encoder_kwargs)
+                    for _ in range(2)]
+
+    # Per-modality patch adapters (always trainable; the encoder may be
+    # frozen but the adapter has to learn to project encoder features
+    # into the shared transformer dim regardless).
+    adapters = [PatchAdapter(enc.out_channels, embed_dim, enc.out_size)
+                for enc in encs]
     fusion = FusionTransformer(embed_dim, n_heads, n_layers, dropout=fusion_dropout)
     if proj_in is None:
         proj_in = embed_dim
     projection = build_projection_mlp(proj_in, proj_hidden, proj_out)
-    return BimodalEncoder(encs, adapters, fusion, projection,
-                          num_mask=num_mask, mask_ratio=mask_ratio)
+    return BimodalEncoder(
+        encs, adapters, fusion, projection,
+        num_mask=num_mask, mask_ratio=mask_ratio,
+        freeze_encoders=freeze_encoder,
+    )

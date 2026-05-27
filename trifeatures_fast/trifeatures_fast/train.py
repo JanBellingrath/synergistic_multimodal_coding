@@ -295,10 +295,12 @@ def train(cfg: TrainConfig) -> Dict[str, float]:
                 synergy_attr=tuple(cfg.synergy_attr),
                 share_attr=cfg.share_attr,
                 directions=cfg.synthetic_directions,
+                pin_marginals=cfg.synthetic_pin_marginals,
                 seed=cfg.seed,
             ).to(device)
             print(f"[train] sampler=synthetic_relational "
                   f"directions={cfg.synthetic_directions} "
+                  f"pin_marginals={cfg.synthetic_pin_marginals} "
                   f"N_pairs={idx_pairs_t.shape[0]} "
                   f"(asset KNN tables ignored if any)")
         else:
@@ -308,6 +310,31 @@ def train(cfg: TrainConfig) -> Dict[str, float]:
 
     N_pairs = idx_pairs_t.shape[0]
     print(f"[train] N_pairs={N_pairs}")
+
+    # ------------------------------------------------------------------
+    # Optional latent cache: skip the (frozen) encoder forward at training
+    # time by looking up pre-augmented + pre-encoded feature maps.  Built
+    # once via ``scripts/build_latent_cache.py``; requires a
+    # ``pretrained_encoder_path`` and (typically) ``freeze_encoder=True``.
+    # ------------------------------------------------------------------
+    latent_cache = None
+    if cfg.latent_cache_path is not None:
+        from trifeatures_fast.latent_cache import LatentCache
+        latent_cache = LatentCache.load(cfg.latent_cache_path, device=device)
+        # Sanity-check the cache against this run's image_size / image set.
+        if latent_cache.image_size != int(cfg.image_size):
+            raise RuntimeError(
+                f"latent_cache image_size={latent_cache.image_size} != "
+                f"cfg.image_size={cfg.image_size}.")
+        if latent_cache.train_names != list(names_train):
+            raise RuntimeError(
+                "latent_cache train_names do not match this run's "
+                "list_images(root, 'train'). Rebuild the cache against the "
+                "correct dataset root.")
+        print(f"[train] loaded latent cache from {cfg.latent_cache_path}: "
+              f"K_aug={latent_cache.k_aug} feat=({latent_cache.feat_C}, "
+              f"{latent_cache.feat_S}, {latent_cache.feat_S}) "
+              f"dtype={latent_cache.train_features.dtype}")
 
     # ------------------------------------------------------------------
     # Model + losses + optimiser.
@@ -328,8 +355,19 @@ def train(cfg: TrainConfig) -> Dict[str, float]:
         proj_hidden=cfg.proj_hidden,
         proj_out=cfg.proj_out,
         fusion_dropout=cfg.fusion_dropout,
+        pretrained_encoder_path=cfg.pretrained_encoder_path,
+        share_encoder=cfg.share_encoder,
+        freeze_encoder=cfg.freeze_encoder,
     ).to(device)
-    print(f"[train] model params = {sum(p.numel() for p in model.parameters())}")
+    if cfg.pretrained_encoder_path is not None:
+        n_total = sum(p.numel() for p in model.parameters())
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        print(f"[train] loaded pretrained encoder from "
+              f"{cfg.pretrained_encoder_path} (share_encoder={cfg.share_encoder}, "
+              f"freeze_encoder={cfg.freeze_encoder}); model params total={n_total} "
+              f"trainable={n_train}")
+    else:
+        print(f"[train] model params = {sum(p.numel() for p in model.parameters())}")
 
     if cfg.infmasking_enabled:
         base_loss: nn.Module = InfMaskingLoss(temperature=cfg.temperature,
@@ -358,8 +396,14 @@ def train(cfg: TrainConfig) -> Dict[str, float]:
         print("[train] disable_base_loss=True: training on SynfoNCE only "
               "(skipping mask-config forward, base_loss_weight=0).")
 
-    opt_params = (_param_groups_for_optimizer(model, cfg.weight_decay)
-                  if cfg.optimizer_param_groups else model.parameters())
+    # ``_param_groups_for_optimizer`` already drops parameters with
+    # ``requires_grad=False``, so a frozen pretrained encoder is naturally
+    # excluded.  When ``optimizer_param_groups=False`` we still filter
+    # explicitly so AdamW does not waste state on frozen tensors.
+    if cfg.optimizer_param_groups:
+        opt_params = _param_groups_for_optimizer(model, cfg.weight_decay)
+    else:
+        opt_params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(opt_params,
                             lr=cfg.lr, weight_decay=cfg.weight_decay)
     make_autocast, use_scaler = _make_autocast(cfg)
@@ -435,6 +479,7 @@ def train(cfg: TrainConfig) -> Dict[str, float]:
                         idx_pairs=idx_pairs_t,
                         synergy_attr=tuple(cfg.synergy_attr),
                         share_attr=cfg.share_attr,
+                        pin_marginals=cfg.synthetic_pin_marginals,
                     )
                     asserted_synthetic_once = True
             else:
@@ -450,30 +495,46 @@ def train(cfg: TrainConfig) -> Dict[str, float]:
                 # Efficient image-index path: encode each unique image once,
                 # then broadcast tokens to pool positions. See
                 # SyntheticRelationalCandidateBuilder docstring.
+                #
+                # When a ``latent_cache`` is configured, we skip the
+                # (frozen) encoder forward entirely and gather the
+                # pre-computed feature maps for two random view indices
+                # per unique image.  Anchor + synthetic negatives sharing
+                # the same image_idx automatically share the picked view,
+                # so augmentation pinning across pool positions is
+                # preserved by construction (lookup is deterministic in
+                # image_idx for any given draw).
                 # --------------------------------------------------------
                 u_mod1_idx, inv_mod1 = torch.unique(
                     pool.pool_image_idx_mod1, return_inverse=True)
                 u_mod2_idx, inv_mod2 = torch.unique(
                     pool.pool_image_idx_mod2, return_inverse=True)
-                im1_u = images_train.index_select(0, u_mod1_idx)
-                im2_u = images_train.index_select(0, u_mod2_idx)
-                # One augmentation per (image, view); broadcast to all pool
-                # positions sharing that image. This *pins* the augmentation
-                # of the conditioning side identically across the anchor and
-                # its synthetic negatives, so the contrast probes only the
-                # synergy-constitutive feature difference.
-                x1_mod1_u, x2_mod1_u = _augment_two_views(im1_u, cfg)
-                x1_mod2_u, x2_mod2_u = _augment_two_views(im2_u, cfg)
 
                 with make_autocast():
-                    toks_v1_mod1_u = model.adapters[0](
-                        model.encoders[0](x1_mod1_u))
-                    toks_v2_mod1_u = model.adapters[0](
-                        model.encoders[0](x2_mod1_u))
-                    toks_v1_mod2_u = model.adapters[1](
-                        model.encoders[1](x1_mod2_u))
-                    toks_v2_mod2_u = model.adapters[1](
-                        model.encoders[1](x2_mod2_u))
+                    if latent_cache is not None:
+                        # Gather (N_unique, C, H, W) feature maps; let the
+                        # adapter's Conv1x1 promote dtype during AMP.
+                        f1_v1, f1_v2 = latent_cache.gather_two_views(u_mod1_idx)
+                        f2_v1, f2_v2 = latent_cache.gather_two_views(u_mod2_idx)
+                        toks_v1_mod1_u = model.adapters[0](f1_v1)
+                        toks_v2_mod1_u = model.adapters[0](f1_v2)
+                        toks_v1_mod2_u = model.adapters[1](f2_v1)
+                        toks_v2_mod2_u = model.adapters[1](f2_v2)
+                    else:
+                        im1_u = images_train.index_select(0, u_mod1_idx)
+                        im2_u = images_train.index_select(0, u_mod2_idx)
+                        # One augmentation per (image, view); broadcast to
+                        # all pool positions sharing that image.
+                        x1_mod1_u, x2_mod1_u = _augment_two_views(im1_u, cfg)
+                        x1_mod2_u, x2_mod2_u = _augment_two_views(im2_u, cfg)
+                        toks_v1_mod1_u = model.adapters[0](
+                            model.encoders[0](x1_mod1_u))
+                        toks_v2_mod1_u = model.adapters[0](
+                            model.encoders[0](x2_mod1_u))
+                        toks_v1_mod2_u = model.adapters[1](
+                            model.encoders[1](x1_mod2_u))
+                        toks_v2_mod2_u = model.adapters[1](
+                            model.encoders[1](x2_mod2_u))
 
                     toks_v1_m1 = toks_v1_mod1_u.index_select(0, inv_mod1)
                     toks_v2_m1 = toks_v2_mod1_u.index_select(0, inv_mod1)

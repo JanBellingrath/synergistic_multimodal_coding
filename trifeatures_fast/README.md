@@ -69,6 +69,63 @@ python scripts/run_sweep.py \
     --out /tmpdir/$USER/results/trifeatures_fast/sweep_v0
 ```
 
+## Frozen pretrained encoder (synergy-only sampler path)
+
+To isolate the synergy term, keep the unimodal encoder fixed across runs.
+The encoder is pretrained ONCE with supervised CE on Trifeatures
+attributes (shape / color / texture, 10 classes each); downstream
+multimodal training (CoMM / InfMasking / SynfoNCE) sees only the
+adapter / fusion / projection / critic as trainable parameters.
+
+```bash
+# 1. (One-off) Pretrain the AlexNet encoder on Trifeatures attributes.
+#    Matches InfMasking synfonce/train_conditioner: full AlexNet classifier
+#    trunk (4096-d heads), mild RRC aug (no colour jitter), lr=1e-3,
+#    100 epochs.  Exports backbone.features only + accuracy metadata.
+sbatch slurm/pretrain_encoder.sbatch
+# or (interactive):
+python scripts/pretrain_encoder.py \
+    --save-path /tmpdir/$USER/cache/trifeatures_fast/pretrained_encoder.pt \
+    --epochs 50
+
+# 2. (Optional, one-off) Build a pre-augmented latent cache so the frozen
+#    encoder forward is paid once.  Each train image gets K_AUG augmented
+#    views encoded through the frozen encoder; train.py then gathers two
+#    random views per step instead of running the CNN.
+sbatch --export=ENCODER=/tmpdir/$USER/cache/trifeatures_fast/pretrained_encoder.pt,K_AUG=16 \
+    slurm/build_latent_cache.sbatch
+
+# 3. Run the synergy-only multimodal training with frozen encoder + cache.
+#    `negative_sampler=synthetic_relational` pins all marginals; only the
+#    synergy-constitutive feature varies between positive / negative pairs.
+python scripts/run_train.py \
+    --pretrained-encoder /tmpdir/$USER/cache/trifeatures_fast/pretrained_encoder.pt \
+    --share-encoder --freeze-encoder \
+    --latent-cache /tmpdir/$USER/cache/trifeatures_fast/latent_cache.pt \
+    --negative-sampler synthetic_relational \
+    --image-size 224 --encoder-name alexnet \
+    --embed-dim 512 --n-heads 8 --proj-hidden 512 --proj-out 256 \
+    --epochs 50 --lambda-syn 0.1 --seed 42
+```
+
+Notes
+-----
+* ``--share-encoder`` makes both modalities use the SAME encoder instance
+  (the supervised pretraining sees the image, not which modality slot it
+  later represents).
+* ``--freeze-encoder`` sets ``requires_grad=False`` and forces the encoder
+  into permanent eval mode (the override survives ``model.train()``).
+* ``--latent-cache`` is optional: without it, the frozen encoder runs at
+  every step (slow but valid).  With it, encoder forwards are skipped and
+  the cache is gathered + fed through the trainable patch adapter.
+* The synergy-only sampler ``synthetic_relational`` is the recommended
+  pairing here: pool positions share image indices, so the cache lookup
+  is also dedupe-friendly (same anchor + synthetic negatives -> same
+  picked view -> identical augmentation pinning).
+* The base loss can be turned off (``--disable-base-loss``) to train on
+  pure SynfoNCE / synergy-NCE; CoMM and InfMasking remain available via
+  the existing ``--no-infmasking`` flag.
+
 ## Multi-GPU (optional)
 
 Single-GPU is the default and the math is unchanged from earlier

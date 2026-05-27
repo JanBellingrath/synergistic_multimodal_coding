@@ -96,6 +96,36 @@ def parse_args() -> argparse.Namespace:
     p.set_defaults(distributed=False, sync_bn=True,
                    ddp_find_unused_parameters=True)
 
+    # ----- pretrained-encoder + latent-cache (frozen multimodal training) -----
+    p.add_argument("--pretrained-encoder", dest="pretrained_encoder_path",
+                   default=None,
+                   help="Path to encoder .pt (saved by pretrain_encoder.py). "
+                        "Loads its weights into both modality slots.")
+    p.add_argument("--share-encoder", dest="share_encoder",
+                   action="store_true",
+                   help="Both modalities point to the SAME encoder instance.")
+    p.add_argument("--no-share-encoder", dest="share_encoder",
+                   action="store_false")
+    p.set_defaults(share_encoder=False)
+    p.add_argument("--freeze-encoder", dest="freeze_encoder",
+                   action="store_true",
+                   help="Freeze encoder weights and force eval() mode.")
+    p.add_argument("--no-freeze-encoder", dest="freeze_encoder",
+                   action="store_false")
+    p.set_defaults(freeze_encoder=False)
+    p.add_argument("--latent-cache", dest="latent_cache_path",
+                   default=None,
+                   help="Path to a latent_cache .pt; bypasses encoder fwd.")
+
+    # ----- negative sampler (for the synergy-only path) -----
+    p.add_argument("--negative-sampler", default=None,
+                   choices=["knn", "relational_invalid", "synthetic_relational"])
+    p.add_argument("--synthetic-directions", default=None,
+                   choices=["mod1", "mod2", "both"])
+    p.add_argument("--disable-base-loss", dest="disable_base_loss",
+                   action="store_true")
+    p.set_defaults(disable_base_loss=None)
+
     p.add_argument("--save-model", action="store_true")
     p.add_argument("--log-every", type=int, default=50)
     return p.parse_args()
@@ -146,6 +176,16 @@ def main() -> None:
     cfg.distributed = bool(args.distributed)
     cfg.sync_bn = bool(args.sync_bn)
     cfg.ddp_find_unused_parameters = bool(args.ddp_find_unused_parameters)
+    cfg.pretrained_encoder_path = args.pretrained_encoder_path
+    cfg.share_encoder = bool(args.share_encoder)
+    cfg.freeze_encoder = bool(args.freeze_encoder)
+    cfg.latent_cache_path = args.latent_cache_path
+    if args.negative_sampler is not None:
+        cfg.negative_sampler = args.negative_sampler
+    if args.synthetic_directions is not None:
+        cfg.synthetic_directions = args.synthetic_directions
+    if args.disable_base_loss is not None:
+        cfg.disable_base_loss = bool(args.disable_base_loss)
     cfg.save_model = args.save_model
     cfg.log_every = args.log_every
 
