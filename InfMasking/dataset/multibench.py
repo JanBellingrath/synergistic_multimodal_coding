@@ -9,6 +9,7 @@ from torchvision.transforms import (RandomApply, Compose, RandomChoice,
                                     ToTensor, Normalize)
 from pytorch_lightning import LightningDataModule
 from torch.utils.data import Dataset
+from torch.utils.data._utils.collate import default_collate
 from collections.abc import Iterable
 # Local imports
 from utils import GaussianBlur
@@ -40,15 +41,18 @@ class MultiBenchDataModule(LightningDataModule):
                  model: str,
                  batch_size: int = 32,
                  num_workers: int = 0,
+                 synfonce_k_step: int = 9,
+                 synfonce_seed: int = None,
                  **kwargs):
         """
         Args:
             dataset: in {"mimic", "mosi", "humor", "sarcasm", "visionandtouch", "visionandtouch-bin"}
-            model: in {'Sup', 'CoMM', 'CLIP', 'CrossSelf', 'InfMasking'}
+            model: in {'Sup', 'CoMM', 'CLIP', 'CrossSelf', 'InfMasking', 'SynFoNCE'}
                 The model defines the augmentations to apply:
                     - Sup, SupervisedClassifier: no augmentation, returns the modalities + label
                     - CLIP: no augmentation, returns the modalities without labels
-                    - CoMM, InfMasking: augmentation for each modality, returns pairs of augmented modalities
+                    - CoMM, InfMasking, SynFoNCE: augmentation for each modality,
+                      returns pairs of augmented modalities
                     - CrossSelf: augmentation + original modality
             batch_size: Batch size given to dataloader (train, val, test)
             num_workers: Number of CPU workers for data loading
@@ -59,6 +63,8 @@ class MultiBenchDataModule(LightningDataModule):
         self.model = model
         self.batch_size = batch_size
         self.num_workers = num_workers
+        self.synfonce_k_step = synfonce_k_step
+        self.synfonce_seed = synfonce_seed
         self.dataset_kwargs = kwargs
 
         if self.model == "Sup":
@@ -71,6 +77,12 @@ class MultiBenchDataModule(LightningDataModule):
             self.test_dataset = MultiBenchCLIP(self.dataset, "test", **self.dataset_kwargs)
         elif self.model == "CoMM" or self.model == "InfMasking":
             self.train_dataset = MultiBenchSSL(self.dataset, "train", **self.dataset_kwargs)
+            self.val_dataset = MultiBenchSSL(self.dataset, "val", **self.dataset_kwargs)
+            self.test_dataset = MultiBenchSSL(self.dataset, "test", **self.dataset_kwargs)
+        elif self.model == "SynFoNCE":
+            self.train_dataset = MultiBenchSynFoNCE(
+                self.dataset, "train", k_step=self.synfonce_k_step,
+                rng_seed=self.synfonce_seed, **self.dataset_kwargs)
             self.val_dataset = MultiBenchSSL(self.dataset, "val", **self.dataset_kwargs)
             self.test_dataset = MultiBenchSSL(self.dataset, "test", **self.dataset_kwargs)
         elif self.model == "CrossSelf":
@@ -179,6 +191,113 @@ class MultiBenchSSL(MultiBench):
         aug1 = collate_fn_timeseries([X1 for (X1, X2) in inputs], max_seq_length)
         aug2 = collate_fn_timeseries([X2 for (X1, X2) in inputs], max_seq_length)
         return aug1, aug2
+
+
+class MultiBenchSynFoNCE(MultiBenchSSL):
+    """MultiBench SSL dataset with random sample-pool negatives for SynFoNCE.
+
+    This preserves the underlying MultiBench sample loading, augmentations, and
+    collation while adding the same pool interface used by the SynFoNCE loss:
+    anchors occupy the first ``B`` pool slots, followed by deduplicated random
+    non-anchor samples from the same training split.
+    """
+
+    def __init__(self, dataset: str, split: str, k_step: int = 9,
+                 rng_seed: int = None, **dataset_kwargs):
+        super().__init__(dataset, split, **dataset_kwargs)
+        self.k_step = int(k_step)
+        self._base_collate_fn = self.collate_fn
+        self.collate_fn = self.collate_fn_synfonce
+        self._gen = torch.Generator()
+        if rng_seed is not None:
+            self._gen.manual_seed(int(rng_seed))
+
+    def __getitem__(self, i):
+        return super().__getitem__(i), i
+
+    def _sample_random_neighbours(self, anchor_ids: torch.Tensor):
+        """Sample random non-anchor dataset indices per direction.
+
+        The sampler follows the ``random_pairs`` control path: it excludes only
+        the anchor itself and otherwise samples uniformly from the train split.
+        """
+        B = int(anchor_ids.shape[0])
+        n = len(self)
+        if n < 2:
+            raise RuntimeError("SynFoNCE random negatives require at least two training samples.")
+        if self.k_step <= 0:
+            empty = torch.empty(B, 0, dtype=torch.long)
+            return empty, empty
+
+        def sample_one_direction():
+            raw = torch.randint(0, n - 1, (B, self.k_step), generator=self._gen)
+            # Map [0, n - 2] to [0, n) \ {anchor_id} for each row.
+            anchors = anchor_ids.view(B, 1)
+            return raw + (raw >= anchors).long()
+
+        return sample_one_direction(), sample_one_direction()
+
+    def _collate_views(self, views: List):
+        if self._base_collate_fn is None:
+            return default_collate(views)
+        return self._base_collate_fn(views)
+
+    def collate_fn_synfonce(self, samples: List):
+        B = len(samples)
+        anchor_views = [views for (views, _) in samples]
+        anchor_ids = torch.as_tensor([int(i) for (_, i) in samples], dtype=torch.long)
+
+        nbr_mod1, nbr_mod2 = self._sample_random_neighbours(anchor_ids)
+
+        seen = set(anchor_ids.tolist())
+        non_anchor_neighbours = []
+        for rows in (nbr_mod1.tolist(), nbr_mod2.tolist()):
+            for nbrs in rows:
+                for j in nbrs:
+                    if j in seen:
+                        continue
+                    seen.add(j)
+                    non_anchor_neighbours.append(j)
+
+        pool_ids = anchor_ids.tolist() + non_anchor_neighbours
+        pool_views = list(anchor_views)
+        for j in non_anchor_neighbours:
+            pool_views.append(super(MultiBenchSynFoNCE, self).__getitem__(j))
+
+        x1, x2 = self._collate_views(pool_views)
+
+        M = len(pool_ids)
+        pool_id_to_pos = {pid: p for p, pid in enumerate(pool_ids)}
+        candidate_mask_mod1 = torch.zeros(B, M, dtype=torch.bool)
+        candidate_mask_mod2 = torch.zeros(B, M, dtype=torch.bool)
+        arange_b = torch.arange(B, dtype=torch.long)
+        candidate_mask_mod1[arange_b, arange_b] = True
+        candidate_mask_mod2[arange_b, arange_b] = True
+
+        if self.k_step > 0:
+            pos_nbr_mod1 = torch.as_tensor(
+                [[pool_id_to_pos[int(j)] for j in row] for row in nbr_mod1],
+                dtype=torch.long)
+            pos_nbr_mod2 = torch.as_tensor(
+                [[pool_id_to_pos[int(j)] for j in row] for row in nbr_mod2],
+                dtype=torch.long)
+            true_like_pos = torch.ones_like(pos_nbr_mod1, dtype=torch.bool)
+            candidate_mask_mod1.scatter_(1, pos_nbr_mod1, true_like_pos)
+            candidate_mask_mod2.scatter_(1, pos_nbr_mod2, true_like_pos)
+
+        return {
+            "x1": x1,
+            "x2": x2,
+            "anchor_pool_idx": arange_b,
+            "anchor_ids": anchor_ids,
+            "pool_ids": torch.as_tensor(pool_ids, dtype=torch.long),
+            "candidate_mask_mod1": candidate_mask_mod1,
+            "candidate_mask_mod2": candidate_mask_mod2,
+            "pool_size": M,
+            "batch_size": B,
+            "k_step": self.k_step,
+            "negative_sampler": "random_pairs",
+        }
 
 
 class MultiBenchCrossSelf(MultiBench):

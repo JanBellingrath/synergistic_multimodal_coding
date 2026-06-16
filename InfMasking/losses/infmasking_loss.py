@@ -83,10 +83,11 @@ class InfMaskingLoss(nn.Module):
         logits /= self.temperature
         
         # compute the masklabel
-        labels = torch.zeros(logits.shape[0], dtype=torch.long).cuda()
+        device = q.device
+        labels = torch.zeros(logits.shape[0], dtype=torch.long, device=device)
         mask_loss = 0.5 * torch.bmm(torch.bmm(q.reshape(B, 1, E), k_sigma), q.reshape(B, E, 1)).mean() / self.temperature
 
-        criterion = nn.CrossEntropyLoss().cuda()
+        criterion = nn.CrossEntropyLoss().to(device)
         cls_loss = criterion(logits, labels)
 
         return mask_loss + cls_loss

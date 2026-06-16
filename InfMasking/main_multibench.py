@@ -32,6 +32,7 @@ def main(cfg: DictConfig):
         - CrossSelf
         - CoMM
         - InfMasking
+        - SynFoNCE
     """
 
     # fix the seed for repro
@@ -41,7 +42,7 @@ def main(cfg: DictConfig):
     # create model + save hyper-parameters
     dataset = cfg.data.data_module.dataset # Which MultiBench dataset to load
     kwargs = dict()
-    if cfg.model.name  == "CoMM" or cfg.model.name == "InfMasking":
+    if cfg.model.name in {"CoMM", "InfMasking", "SynFoNCE"}:
         encoders = instantiate(cfg[dataset]["encoders"]) # encoders specific to each dataset
         adapters = instantiate(cfg[dataset]["adapters"]) # adapters also specific
         kwargs["encoder"] = {
@@ -64,10 +65,13 @@ def main(cfg: DictConfig):
     model.save_hyperparameters(cfg)
 
     # Data loading code
+    data_kwargs = dict(model=cfg.model.name,
+                       modalities=cfg[dataset]["modalities"],
+                       task=cfg[dataset]["task"])
+    if cfg.model.name == "SynFoNCE":
+        data_kwargs["synfonce_seed"] = cfg.seed
     data_module = instantiate(cfg.data.data_module,
-                              model=cfg.model.name,
-                              modalities=cfg[dataset]["modalities"],
-                              task=cfg[dataset]["task"],
+                              **data_kwargs,
                               **cfg[dataset]["kwargs"])
 
     downstream_data_module = instantiate(cfg.data.data_module,

@@ -1,0 +1,30 @@
+name: SynFoNCE
+
+model:
+  _target_: pl_modules.synfonce_module.SynFoNCEModel
+  encoder: # Multi-modal model to be trained
+    _target_: models.inffusion.InfFusion
+    embed_dim: 40
+    fusion: "concat"
+    pool: "cls"
+    n_heads: 8
+    n_layers: 1
+    add_bias_kv: False
+    dropout: 0
+
+  projection: # Projection head
+    _target_: pl_modules.synfonce_module.SynFoNCEModel._build_mlp
+    in_dim: ${model.model.encoder.embed_dim}
+    mlp_dim: 512
+    out_dim: 256
+
+  loss_kwargs: # InfMasking base loss
+    temperature: 0.1
+    mask_lambda: 1
+
+  # SynFoNCE additive term. Override these from CLI for sweeps, e.g.
+  # model.model.lambda_syn=0.5 model.model.synfonce_temperature=0.05
+  lambda_syn: 1.0
+  synfonce_temperature: null
+  lambda_syn_warmup_epochs: 0
+  lambda_syn_start: 0.0
