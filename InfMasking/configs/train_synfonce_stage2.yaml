@@ -1,0 +1,44 @@
+defaults:
+  - _self_
+  - model: synfonce_stage2
+
+seed: 0
+
+mode: "train"  # train | preprocess | test
+
+# Separate root so stage-two never overwrites stage-one checkpoints / assets.
+trainer:
+  _target_: pytorch_lightning.Trainer
+  accelerator: "auto"
+  devices: 1
+  max_epochs: 1
+  default_root_dir: "./stage2_runs"
+  deterministic: false
+  enable_checkpointing: true
+
+optim:
+  lr: 1e-4
+  weight_decay: 0.0
+
+# Synthetic smoke path (no external data). Set use_synthetic=false for
+# benchmark adapters wired in a later phase.
+use_synthetic: true
+synthetic:
+  n: 32
+  dim1: 8
+  dim2: 8
+  embed_dim: 16
+  batch_size: 4
+
+# Paths — stage1_init_checkpoint must NOT be passed as trainer.fit ckpt_path.
+stage1_init_checkpoint: null
+resume_stage2_checkpoint: null
+stage2_assets_path: null
+output_dir: "./stage2_runs"
+
+preprocess:
+  batch_size: 8
+  cache_Z0: true
+  M: 8
+  K: 3
+  ess_target: 4.0

@@ -168,24 +168,17 @@ class FusionTransformer(nn.Module):
         mask = torch.gather(mask, dim=1, index=ids_restore).unsqueeze(dim_feature)
         return  mask # [N, L, 1]
 
-    def forward(self, x: List[torch.Tensor], key_padding_mask: List[torch.Tensor] = None):
+    def forward_unmasked(self, x: List[torch.Tensor], key_padding_mask: List[torch.Tensor] = None):
+        """Unmasked concat+CLS (or mean) fusion. Never computes InfMasking mask views.
+
+        Does not read or mutate ``self.random_mask``. Safe under exceptions,
+        gradient checkpointing, and distributed execution.
         """
-        :param x: input tensors
-        :param key_padding_mask: torch mask of type bool. `True` indicates unattended tokens.
-        :return:
-        """
-        # Concatenate over tokens + self-attention
         if self.fusion == "concat":
-            # compute masked representation
-            mask_outputs = []
-            if self.random_mask:
-                mask_outputs = [self.get_mask_no_cross(x, key_padding_mask) for i in range(self.num_mask)]
-            
-            # compute multimodal representation
             x = torch.cat(x, dim=self.token_dim)
             if key_padding_mask is not None:
                 key_padding_mask = torch.cat(key_padding_mask, dim=self.token_dim)
-            if self.pool == "cls": # append cls token at the beginning
+            if self.pool == "cls":  # append cls token at the beginning
                 cls_token = repeat(self.cls_token, '1 1 d -> b 1 d', b=x.shape[0])
                 x = torch.cat((cls_token, x), dim=self.token_dim)
                 if key_padding_mask is not None:
@@ -204,10 +197,9 @@ class FusionTransformer(nn.Module):
                 x = x[:, 0] if self.token_dim == 1 else x[0]
             else:
                 x = x.mean(dim=self.token_dim)
-            return x, mask_outputs
+            return x
 
-        # Cross-attention + concatenate over tokens
-        elif self.fusion == "x-attn":
+        if self.fusion == "x-attn":
             if self.pool == "cls":
                 raise ValueError("Only `mean` pool is implemented for cross-attention.")
             if len(x) != 2:
@@ -217,8 +209,30 @@ class FusionTransformer(nn.Module):
             x1, x2 = x
             x = torch.cat([self.resblocks[0](x1, x2, key_padding_mask),
                            self.resblocks[1](x2, x1, key_padding_mask)], dim=self.token_dim)
-            x = self.norm(x).mean(dim=self.token_dim)
-            return x
+            return self.norm(x).mean(dim=self.token_dim)
+
+        raise ValueError(f"Unknown fusion mode: {self.fusion}")
+
+    def forward(self, x: List[torch.Tensor], key_padding_mask: List[torch.Tensor] = None):
+        """
+        :param x: input tensors
+        :param key_padding_mask: torch mask of type bool. `True` indicates unattended tokens.
+        :return:
+        """
+        # Concatenate over tokens + self-attention
+        if self.fusion == "concat":
+            # compute masked representation
+            mask_outputs = []
+            if self.random_mask:
+                mask_outputs = [self.get_mask_no_cross(x, key_padding_mask) for i in range(self.num_mask)]
+
+            # compute multimodal representation (shared with forward_unmasked)
+            x = self.forward_unmasked(x, key_padding_mask=key_padding_mask)
+            return x, mask_outputs
+
+        # Cross-attention + concatenate over tokens
+        elif self.fusion == "x-attn":
+            return self.forward_unmasked(x, key_padding_mask=key_padding_mask)
 
     def get_mask_no_cross(self, x:List[torch.Tensor], key_padding_mask:List[torch.Tensor] = None):
         
@@ -357,6 +371,39 @@ class InfFusion(nn.Module):
     def encode_single_mod(self, x: torch.Tensor, mod: int):
         assert 0 <= mod < self.num_modalities, "Wrong input modality"
         return self.encoders[mod](x)
+
+    def encode_modality(self, mod: int, x: torch.Tensor):
+        """Encode one modality through encoder + input adapter.
+
+        Returns ``(tokens, key_padding_mask)`` where ``key_padding_mask`` uses
+        PyTorch convention (``True`` = ignore / pad). Mask is all-False when
+        the encoder does not supply one — matching ``forward`` defaults.
+        """
+        assert 0 <= mod < self.num_modalities, "Wrong input modality"
+        embedding = self.encoders[mod](x)
+        attn_mask_ = None
+        if isinstance(embedding, dict):
+            attn_mask_ = embedding["attention_mask"]
+            embedding = embedding["token_embeddings"]
+        adapter = self.input_adapters[mod]
+        tokens = adapter(embedding) if adapter is not None else embedding
+        if attn_mask_ is None:
+            attn_mask_ = torch.zeros_like(tokens[:, :, 0]).bool()
+        return tokens, attn_mask_
+
+    def fuse_encoded_unmasked(
+        self,
+        latent_tokens: List[torch.Tensor],
+        key_padding_mask: Optional[List[torch.Tensor]] = None,
+    ):
+        """Pre-projection fused Z from pre-encoded modality tokens.
+
+        Does not compute InfMasking masked views and does not toggle
+        ``fusion_transformer.random_mask``.
+        """
+        return self.fusion_transformer.forward_unmasked(
+            latent_tokens, key_padding_mask=key_padding_mask
+        )
 
 class LinearFusion(nn.Module):
     def __init__(self,
