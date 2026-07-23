@@ -1,0 +1,38 @@
+name: SynFoNCEStage2
+
+# Stage-two fusion-only training. Coefficients are explicit — no silent defaults
+# for real experiments beyond the smoke-test-friendly values below.
+model:
+  _target_: synfonce.stage2.module.Stage2SynFoNCEModule
+  experiment_seed: ${seed}
+  assert_optimizer_params: true
+  geometry_K: 9
+  sampler: adaptive_kernel
+
+objective:
+  lambda_base: 0.0
+  lambda_syn: 1.0
+  beta_keep: 0.1
+  lambda_syn_warmup_epochs: 0
+  lambda_syn_start: 0.0
+  temperature: 0.1
+  enabled_directions: [1, 2]
+  candidate_mode: copy_anchor
+  # Default contrast space is pre-projection fused Z (linear-probe space).
+  # Set to projected_ablation only for the named ablation.
+  contrast_space: pre_projection
+
+geometry:
+  M: 64
+  K: 9
+  ess_target: 32.0
+  block_size: 1024
+  sampler: adaptive_kernel
+  pooling: masked_mean
+
+# Checkpoint concepts (never pass stage1 as Lightning ckpt_path for fit):
+#   stage1_init_checkpoint: initialize a new stage-two run
+#   resume_stage2_checkpoint: resume an interrupted stage-two run
+stage1_init_checkpoint: null
+resume_stage2_checkpoint: null
+stage2_assets_path: null

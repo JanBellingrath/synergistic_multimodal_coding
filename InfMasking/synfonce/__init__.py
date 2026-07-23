@@ -22,3 +22,16 @@ Sub-modules:
 
 from synfonce.loss import SynfoNCELoss, CombinedLoss  # noqa: F401
 from synfonce.pl_modules import CoMMSynfoNCE, InfMaskingSynfoNCE  # noqa: F401
+
+# Stage-two engine (additive; does not alter the legacy one-stage path).
+# Importing stage2 is optional — keep legacy imports working if stage2 deps fail.
+try:
+    from synfonce.stage2 import (  # noqa: F401
+        Stage2SynFoNCEModule,
+        StructuredSynFoNCELoss,
+        Stage2Objective,
+        Stage2GeometryConfig,
+        Stage2ObjectiveConfig,
+    )
+except Exception:  # pragma: no cover - preserve legacy import surface
+    pass
