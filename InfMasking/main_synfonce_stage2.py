@@ -1,4 +1,6 @@
-"""Stage-two SynFoNCE entry point (synthetic smoke + UR-FUNNY / humor).
+"""Stage-two SynFoNCE entry point (synthetic smoke + Affect benchmarks).
+
+Supported Affect benchmarks: UR-FUNNY (humor), MOSI (mosi), MUSTARD (sarcasm).
 
 Checkpoint concepts (do not conflate):
   - stage1_init_checkpoint: initialize a *new* stage-two optimization
@@ -27,10 +29,12 @@ from pytorch_lightning.callbacks import EarlyStopping, ModelCheckpoint
 from pytorch_lightning.loggers import TensorBoardLogger
 from torch.utils.data import DataLoader
 
+from synfonce.stage2.affect_specs import AffectBenchmarkSpec, get_affect_spec
 from synfonce.stage2.assets import load_stage2_assets, sha256_file
 from synfonce.stage2.checkpoint_discovery import (
+    discover_affect_stage1_checkpoint,
     discover_and_write_manifests,
-    discover_humor_stage1_checkpoint,
+    parse_ckpt_acc1,
     write_manifest,
 )
 from synfonce.stage2.contracts import (
@@ -117,46 +121,68 @@ def _resolve_output_dir(cfg: DictConfig) -> Path:
     return root / f"seed_{int(cfg.seed)}" / variant
 
 
-def _build_urfunny(cfg: DictConfig, *, split: str = "train"):
-    from synfonce.stage2.adapters.multibench_affect import URFunnyPairedAdapter
+def _canonical_assets_path(cfg: DictConfig) -> Path:
+    """Always ``${output_root}/seed_${SEED}/assets/stage2_assets.pt`` unless overridden."""
+    explicit = cfg.get("stage2_assets_path") or cfg.model.get("stage2_assets_path")
+    if explicit:
+        return Path(str(explicit))
+    root = Path(str(cfg.get("output_root", "./stage2_runs")))
+    return root / f"seed_{int(cfg.seed)}" / "assets" / "stage2_assets.pt"
+
+
+def _build_affect_adapter(cfg: DictConfig, spec: AffectBenchmarkSpec, split: str = "train"):
+    from synfonce.stage2.adapters.multibench_affect import AffectPairedAdapter
 
     data_path = cfg.get("data_path")
     max_samples = cfg.get("max_train_samples") if split == "train" else None
     if cfg.get("smoke") and split == "train" and max_samples is None:
         max_samples = 128
-    return URFunnyPairedAdapter(
+    return AffectPairedAdapter(
+        dataset_alias=spec.dataset_alias,
         data_path=data_path,
+        spec=spec,
         split=split,
         align=True,
         max_samples=int(max_samples) if max_samples is not None else None,
     )
 
 
-def _resolve_stage1_checkpoint(cfg: DictConfig, output_dir: Path) -> Tuple[str, Dict[str, Any]]:
+def _resolve_stage1_checkpoint(
+    cfg: DictConfig,
+    spec: AffectBenchmarkSpec,
+    output_dir: Path,
+) -> Tuple[str, Dict[str, Any]]:
     stage1_init = cfg.get("stage1_init_checkpoint") or cfg.model.get("stage1_init_checkpoint")
     if stage1_init:
         path = str(stage1_init)
         meta = {
             "seed": int(cfg.seed),
+            "dataset_alias": spec.dataset_alias,
+            "display_name": spec.display_name,
             "checkpoint_path": path,
             "checkpoint_sha256": sha256_file(path),
             "validation_acc1": float("nan"),
             "source": "explicit",
+            "model_config": spec.to_model_config(),
         }
         return path, meta
 
     baseline = cfg.get("stage1_baseline_root")
     if not baseline:
         raise ValueError(
-            "UR-FUNNY requires stage1_init_checkpoint or stage1_baseline_root"
+            f"{spec.display_name} requires stage1_init_checkpoint or stage1_baseline_root"
         )
-    manifest = discover_humor_stage1_checkpoint(
+    manifest = discover_affect_stage1_checkpoint(
+        spec.dataset_alias,
         int(cfg.seed),
         baseline_root=Path(str(baseline)),
+        spec=spec,
         repo_root=Path(__file__).resolve().parent.parent,
     )
     man_dir = Path(str(cfg.get("output_root", output_dir))) / "manifests"
-    write_manifest(manifest, man_dir / f"stage1_seed_{cfg.seed}.json")
+    write_manifest(manifest, man_dir / f"stage1_{spec.dataset_alias}_seed_{cfg.seed}.json")
+    if spec.dataset_alias == "humor":
+        write_manifest(manifest, man_dir / f"stage1_seed_{cfg.seed}.json")
     return manifest.checkpoint_path, manifest.to_dict()
 
 
@@ -211,8 +237,9 @@ def _ensure_assets(
         require_loaded_weights=True,
         backend_state_sha256=state_sha,
     )
-    # Extra UR-FUNNY preprocess report fields.
     report = {
+        "dataset_alias": getattr(adapter, "dataset_alias", None),
+        "display_name": getattr(getattr(adapter, "spec", None), "display_name", None),
         "n_samples_after_filtering": len(adapter),
         "sequence_length_histogram": adapter.length_histogram()
         if hasattr(adapter, "length_histogram")
@@ -233,9 +260,15 @@ def _ensure_assets(
     report_path = assets_path.with_suffix(".preprocess_report.json")
     report_path.write_text(json.dumps(report, indent=2, default=str) + "\n")
     print(f"Wrote preprocess report to {report_path}")
+    print(
+        f"Preprocess: n={report['n_samples_after_filtering']} "
+        f"valid_anchor_coverage={report['valid_anchor_coverage']} "
+        f"length_histogram_keys={len(report['sequence_length_histogram'])}"
+    )
 
 
 def _make_train_loader(adapter, module, batch_size: int, seed: int) -> DataLoader:
+    """Synthetic / legacy path: may use exact-length outer batches."""
     train_ds = AnchorIndexDataset(valid_indices=module.valid_anchor_indices)
     if adapter.batch_invariance_policy == BatchInvariancePolicy.EXACT_LENGTH_HOMOGENEOUS_BATCHES:
         sampler = CompatibilityBatchSampler(
@@ -260,6 +293,21 @@ def _make_train_loader(adapter, module, batch_size: int, seed: int) -> DataLoade
     )
 
 
+def _make_affect_train_loader(module, batch_size: int, seed: int) -> DataLoader:
+    """Ordinary shuffled anchor batches; length grouping stays inside the module."""
+    train_ds = AnchorIndexDataset(valid_indices=module.valid_anchor_indices)
+    g = torch.Generator()
+    g.manual_seed(int(seed))
+    return DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        shuffle=True,
+        generator=g,
+        collate_fn=collate_anchor_indices,
+        num_workers=0,
+    )
+
+
 def _direction_label(objective: Stage2ObjectiveConfig) -> str:
     dirs = list(objective.enabled_directions)
     if dirs == [2]:
@@ -271,30 +319,122 @@ def _direction_label(objective: Stage2ObjectiveConfig) -> str:
     return "dirs_" + "_".join(str(d) for d in dirs)
 
 
-def _run_urfunny(cfg: DictConfig) -> None:
-    from synfonce.stage2.humor_stage1 import load_humor_stage1_checkpoint
+def _apply_continuation_control(cfg: DictConfig, objective: Stage2ObjectiveConfig) -> Stage2ObjectiveConfig:
+    """Define continuation_control as InfMasking continuation (no Syn / no keep)."""
+    variant = str(cfg.get("variant", "")).lower()
+    if variant != "continuation_control":
+        return objective
+    from dataclasses import replace
+
+    return replace(
+        objective,
+        lambda_syn=0.0,
+        lambda_base=1.0,
+        beta_keep=0.0,
+    )
+
+
+def _extract_fusion_state_from_lightning(ckpt_path: str) -> Dict[str, torch.Tensor]:
+    pl_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    state = pl_ckpt.get("state_dict", pl_ckpt)
+    fusion_state = {}
+    for k, v in state.items():
+        if "fusion_transformer" not in k:
+            continue
+        for prefix in (
+            "backend.pl_module.encoder.fusion_transformer.",
+            "backend.encoder.fusion_transformer.",
+            "encoder.fusion_transformer.",
+        ):
+            if k.startswith(prefix):
+                fusion_state[k[len(prefix) :]] = v
+                break
+    if not fusion_state:
+        raise RuntimeError(f"Could not find fusion_transformer weights in {ckpt_path}")
+    return fusion_state
+
+
+def _select_stage2_checkpoint(
+    *,
+    output_dir: Path,
+    probe_cb: Stage2LinearProbeCallback,
+    ckpt_cb: ModelCheckpoint,
+    init_fusion_path: Path,
+) -> Dict[str, Any]:
+    """Choose init vs best-validation trained checkpoint; never prefer last-epoch alone."""
+    initial = float(
+        probe_cb.initial_val_acc1
+        if probe_cb.initial_val_acc1 is not None
+        else float("-inf")
+    )
+    trained_best = float(probe_cb.best_trained_val_acc1)
+    trained_epoch = int(probe_cb.best_trained_epoch)
+    trained_path = str(ckpt_cb.best_model_path) if ckpt_cb.best_model_path else ""
+
+    if initial >= trained_best or not trained_path or not Path(trained_path).is_file():
+        selected_type = "init"
+        selected_checkpoint = str(init_fusion_path)
+        best_epoch = -1
+        best_val = initial
+    else:
+        selected_type = "trained"
+        selected_checkpoint = trained_path
+        best_epoch = trained_epoch
+        best_val = trained_best
+
+    return {
+        "selected_type": selected_type,
+        "selected_checkpoint": selected_checkpoint,
+        "best_epoch": best_epoch,
+        "initial_val_acc1": initial,
+        "best_val_acc1": best_val,
+        "best_trained_val_acc1": trained_best,
+        "best_trained_epoch": trained_epoch,
+        "best_model_path": trained_path,
+        "init_fusion_path": str(init_fusion_path),
+    }
+
+
+def _load_fusion_into_backend(backend, selected_type: str, selected_checkpoint: str) -> None:
+    path = Path(selected_checkpoint)
+    if not path.is_file():
+        raise FileNotFoundError(selected_checkpoint)
+    if selected_type == "init" or path.suffix == ".pt":
+        ft_state = torch.load(path, map_location="cpu", weights_only=True)
+        backend.encoder.fusion_transformer.load_state_dict(ft_state, strict=True)
+    else:
+        fusion_state = _extract_fusion_state_from_lightning(str(path))
+        backend.encoder.fusion_transformer.load_state_dict(fusion_state, strict=True)
+
+
+def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
+    from synfonce.stage2.affect_stage1 import load_affect_stage1_checkpoint
 
     output_dir = _resolve_output_dir(cfg)
     output_dir.mkdir(parents=True, exist_ok=True)
     geometry = _geometry_from_cfg(cfg)
-    objective = _objective_from_cfg(cfg)
+    objective = _apply_continuation_control(cfg, _objective_from_cfg(cfg))
 
     if bool(cfg.preprocess.get("cache_Z0", cfg.get("cache_Z0", True))) is False and (
         objective.beta_keep != 0.0
     ):
-        raise ValueError("beta_keep > 0 requires cache_Z0=true for UR-FUNNY")
+        raise ValueError(f"beta_keep > 0 requires cache_Z0=true for {spec.display_name}")
 
-    stage1_init, stage1_meta = _resolve_stage1_checkpoint(cfg, output_dir)
-    assets_path = Path(
-        str(cfg.get("stage2_assets_path") or (output_dir / "assets" / "stage2_assets.pt"))
-    )
+    stage1_init, stage1_meta = _resolve_stage1_checkpoint(cfg, spec, output_dir)
+    assets_path = _canonical_assets_path(cfg)
     assets_path.parent.mkdir(parents=True, exist_ok=True)
 
-    train_adapter = _build_urfunny(cfg, split="train")
+    train_adapter = _build_affect_adapter(cfg, spec, split="train")
     print(
-        f"UR-FUNNY train adapter: n={len(train_adapter)} "
-        f"modalities={train_adapter.modality_names} fingerprint={train_adapter.dataset_fingerprint()}"
+        f"{spec.display_name} ({spec.dataset_alias}) train adapter: "
+        f"n={len(train_adapter)} modalities={train_adapter.modality_names} "
+        f"fingerprint={train_adapter.dataset_fingerprint()}"
     )
+    if spec.dataset_alias == "sarcasm":
+        print(
+            f"MUSTARD filtered train samples={len(train_adapter)} "
+            f"length_histogram={train_adapter.length_histogram()}"
+        )
 
     if cfg.mode == "discover_ckpts":
         seeds = cfg.get("seeds", [42, 43, 44, 45, 46])
@@ -304,11 +444,13 @@ def _run_urfunny(cfg: DictConfig) -> None:
             baseline_root=Path(str(cfg.stage1_baseline_root)),
             output_dir=man_dir,
             repo_root=Path(__file__).resolve().parent.parent,
+            dataset_alias=spec.dataset_alias,
+            spec=spec,
         )
         print(f"Wrote manifests under {man_dir}")
         return
 
-    loaded = load_humor_stage1_checkpoint(stage1_init, strict=True)
+    loaded = load_affect_stage1_checkpoint(stage1_init, spec, strict=True)
     backend = loaded["backend"]
     print("stage1 load report:", loaded["load_report"])
 
@@ -320,7 +462,6 @@ def _run_urfunny(cfg: DictConfig) -> None:
     # Train / test need validated assets.
     _ensure_assets(cfg, train_adapter, backend, assets_path, stage1_init, geometry)
 
-    # Fresh wrap for training (weights already on module inside backend).
     backend.freeze_for_stage2()
     freeze_report = backend.report_trainable_frozen_params()
     print("trainable:", freeze_report.trainable_names)
@@ -339,12 +480,10 @@ def _run_urfunny(cfg: DictConfig) -> None:
         expected_checkpoint_sha256=ckpt_sha,
     )
 
-    # Init Z ≈ Z0 check when keep term is active.
     if objective.beta_keep != 0.0 and module.Z0 is not None:
         with torch.no_grad():
             sample_n = min(8, len(train_adapter))
             idxs = list(range(sample_n))
-            # Group by length for safe fusion.
             from collections import defaultdict
 
             groups = defaultdict(list)
@@ -374,15 +513,17 @@ def _run_urfunny(cfg: DictConfig) -> None:
                 )
 
     batch_size = int(cfg.get("batch_size", 32))
-    train_loader = _make_train_loader(train_adapter, module, batch_size, int(cfg.seed))
+    train_loader = _make_affect_train_loader(module, batch_size, int(cfg.seed))
 
-    val_adapter = _build_urfunny(cfg, split="val")
+    val_adapter = _build_affect_adapter(cfg, spec, split="val")
     probe_cb = Stage2LinearProbeCallback(
         train_adapter,
         val_adapter,
         batch_size=int(cfg.get("probe_batch_size", batch_size)),
         seed=int(cfg.seed),
         run_on_fit_start=True,
+        fastsearch=bool(cfg.get("probe_fastsearch", False)),
+        max_iter=int(cfg.get("probe_max_iter", 100)),
     )
     logger = TensorBoardLogger(str(output_dir), name="logs")
     ckpt_cb = ModelCheckpoint(
@@ -413,6 +554,10 @@ def _run_urfunny(cfg: DictConfig) -> None:
     )
 
     if cfg.mode == "train":
+        # Save initialization fusion as a selectable candidate before training.
+        init_fusion_path = output_dir / "init_fusion_transformer.pt"
+        torch.save(backend.encoder.fusion_transformer.state_dict(), init_fusion_path)
+
         fit_kwargs = {}
         resume = cfg.get("resume_stage2_checkpoint") or cfg.model.get(
             "resume_stage2_checkpoint"
@@ -421,9 +566,32 @@ def _run_urfunny(cfg: DictConfig) -> None:
             fit_kwargs["ckpt_path"] = resume
         trainer.fit(module, train_dataloaders=train_loader, **fit_kwargs)
 
-        # Persist best-val metadata (test not evaluated here).
+        selection = _select_stage2_checkpoint(
+            output_dir=output_dir,
+            probe_cb=probe_cb,
+            ckpt_cb=ckpt_cb,
+            init_fusion_path=init_fusion_path,
+        )
+
+        # Retain final-epoch snapshot, but test must not prefer it over selection.
+        last_fusion_path = output_dir / "last_fusion_transformer.pt"
+        torch.save(backend.encoder.fusion_transformer.state_dict(), last_fusion_path)
+
+        # Persist the selected fusion for reliable test reload.
+        selected_fusion_path = output_dir / "selected_fusion_transformer.pt"
+        if selection["selected_type"] == "init":
+            selected_fusion_path.write_bytes(init_fusion_path.read_bytes())
+        else:
+            fusion_state = _extract_fusion_state_from_lightning(
+                selection["selected_checkpoint"]
+            )
+            torch.save(fusion_state, selected_fusion_path)
+            selection["selected_checkpoint"] = str(selected_fusion_path)
+
         meta = {
             "seed": int(cfg.seed),
+            "benchmark": spec.display_name,
+            "dataset_alias": spec.dataset_alias,
             "variant": str(cfg.get("variant", _direction_label(objective))),
             "stage1": stage1_meta,
             "stage1_checkpoint": stage1_init,
@@ -437,81 +605,70 @@ def _run_urfunny(cfg: DictConfig) -> None:
                 "K": geometry.K,
                 "ess_target": geometry.ess_target,
             },
-            "initial_val_acc1": probe_cb.initial_val_acc1,
-            "best_val_acc1": probe_cb.best_val_acc1,
-            "best_epoch": probe_cb.best_epoch,
-            "best_model_path": ckpt_cb.best_model_path,
+            "n_train_after_filtering": len(train_adapter),
+            "valid_anchor_coverage": {
+                "union": len(module.valid_anchor_indices) / max(len(train_adapter), 1),
+                "n_valid_anchors": len(module.valid_anchor_indices),
+            },
+            "length_histogram": train_adapter.length_histogram(),
+            **selection,
+            "last_fusion_transformer_path": str(last_fusion_path),
+            "selected_fusion_transformer_path": str(selected_fusion_path),
+            # Backward-compatible keys for older eval scripts.
+            "fusion_transformer_path": str(selected_fusion_path),
+            "best_model_path": selection.get("best_model_path"),
         }
-        # Explicit fusion snapshot for reliable test reload.
-        fusion_path = output_dir / "fusion_transformer.pt"
-        torch.save(backend.encoder.fusion_transformer.state_dict(), fusion_path)
-        meta["fusion_transformer_path"] = str(fusion_path)
         (output_dir / "train_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+        print(
+            f"Selected stage-two checkpoint: type={selection['selected_type']} "
+            f"epoch={selection['best_epoch']} "
+            f"initial_val_acc1={selection['initial_val_acc1']:.4f} "
+            f"best_val_acc1={selection['best_val_acc1']:.4f}"
+        )
         return
 
     if cfg.mode == "test":
-        # Evaluate best stage-two checkpoint once on the test split.
         train_meta_path = output_dir / "train_meta.json"
         train_meta = {}
         if train_meta_path.is_file():
             train_meta = json.loads(train_meta_path.read_text())
 
-        fusion_path = cfg.get("fusion_transformer_path") or train_meta.get(
-            "fusion_transformer_path"
+        selected_type = train_meta.get("selected_type")
+        selected_checkpoint = (
+            cfg.get("stage2_test_checkpoint")
+            or train_meta.get("selected_checkpoint")
+            or train_meta.get("selected_fusion_transformer_path")
+            or train_meta.get("best_model_path")
         )
-        stage2_ckpt = cfg.get("stage2_test_checkpoint") or train_meta.get(
-            "best_model_path"
-        )
-        if not fusion_path:
-            # Fall back: extract fusion weights from a Lightning ckpt if present.
-            if not stage2_ckpt:
-                candidates = list(
-                    Path(output_dir).glob("logs/version_*/checkpoints/*.ckpt")
+        # Never prefer last_fusion_transformer.pt / final-epoch snapshot.
+        if not selected_checkpoint:
+            candidates = list(
+                Path(output_dir).glob("logs/version_*/checkpoints/*.ckpt")
+            )
+            if not candidates:
+                raise FileNotFoundError(
+                    f"No stage-two validation-selected checkpoint under {output_dir}"
                 )
-                if not candidates:
-                    raise FileNotFoundError(
-                        f"No stage-two fusion snapshot or checkpoint under {output_dir}"
-                    )
-                from synfonce.stage2.checkpoint_discovery import parse_ckpt_acc1
+            scored = [(p, parse_ckpt_acc1(p)) for p in candidates]
+            scored = [(p, a) for p, a in scored if a is not None]
+            selected_checkpoint = str(
+                max(scored, key=lambda pa: pa[1])[0]
+                if scored
+                else max(candidates, key=lambda p: p.stat().st_mtime)
+            )
+            selected_type = "trained"
 
-                scored = [(p, parse_ckpt_acc1(p)) for p in candidates]
-                scored = [(p, a) for p, a in scored if a is not None]
-                stage2_ckpt = str(
-                    max(scored, key=lambda pa: pa[1])[0]
-                    if scored
-                    else max(candidates, key=lambda p: p.stat().st_mtime)
-                )
+        if selected_type is None:
+            # Infer from path: init snapshot vs lightning / selected fusion.
+            p = Path(str(selected_checkpoint))
+            if "init_fusion" in p.name:
+                selected_type = "init"
+            else:
+                selected_type = "trained"
 
-        loaded2 = load_humor_stage1_checkpoint(stage1_init, strict=True)
+        loaded2 = load_affect_stage1_checkpoint(stage1_init, spec, strict=True)
         backend2 = loaded2["backend"]
-        if fusion_path and Path(str(fusion_path)).is_file():
-            ft_state = torch.load(fusion_path, map_location="cpu", weights_only=True)
-            backend2.encoder.fusion_transformer.load_state_dict(ft_state, strict=True)
-            stage2_ckpt = str(fusion_path)
-        elif stage2_ckpt:
-            pl_ckpt = torch.load(stage2_ckpt, map_location="cpu", weights_only=False)
-            state = pl_ckpt.get("state_dict", pl_ckpt)
-            fusion_state = {}
-            for k, v in state.items():
-                if "fusion_transformer" not in k:
-                    continue
-                # backend.pl_module.encoder.fusion_transformer.* or backend.encoder.*
-                for prefix in (
-                    "backend.pl_module.encoder.fusion_transformer.",
-                    "backend.encoder.fusion_transformer.",
-                    "encoder.fusion_transformer.",
-                ):
-                    if k.startswith(prefix):
-                        fusion_state[k[len(prefix) :]] = v
-                        break
-            if not fusion_state:
-                raise RuntimeError(
-                    f"Could not find fusion_transformer weights in {stage2_ckpt}"
-                )
-            backend2.encoder.fusion_transformer.load_state_dict(fusion_state, strict=True)
-        else:
-            raise FileNotFoundError("No fusion weights available for mode=test")
-
+        _load_fusion_into_backend(backend2, str(selected_type), str(selected_checkpoint))
         backend2.freeze_for_stage2()
         module2 = Stage2SynFoNCEModule(
             backend2,
@@ -527,21 +684,24 @@ def _run_urfunny(cfg: DictConfig) -> None:
         )
         module2.eval()
 
-        test_adapter = _build_urfunny(cfg, split="test")
+        test_adapter = _build_affect_adapter(cfg, spec, split="test")
+        probe_bs = int(cfg.get("probe_batch_size", 32))
         train_loader_sup = make_supervised_loader(
-            train_adapter, batch_size=int(cfg.get("probe_batch_size", 32)), seed=int(cfg.seed)
+            train_adapter, batch_size=probe_bs, seed=int(cfg.seed)
+        )
+        val_loader_sup = make_supervised_loader(
+            val_adapter, batch_size=probe_bs, seed=int(cfg.seed) + 1
         )
         test_loader = make_supervised_loader(
             test_adapter,
-            batch_size=int(cfg.get("probe_batch_size", 32)),
+            batch_size=probe_bs,
             seed=int(cfg.seed) + 2,
         )
 
-        # Matched stage-one baseline under the same exact-length loader.
-        loaded_s1 = load_humor_stage1_checkpoint(stage1_init, strict=True)
+        # Matched stage-one baseline under the same exact-length loaders.
+        loaded_s1 = load_affect_stage1_checkpoint(stage1_init, spec, strict=True)
         backend_s1 = loaded_s1["backend"]
         backend_s1.freeze_for_stage2()
-        # For baseline, use the InfMasking module's extract_features with our loaders.
         s1_module = loaded_s1["module"]
         s1_module.eval()
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -550,11 +710,20 @@ def _run_urfunny(cfg: DictConfig) -> None:
         def _extract_s1(loader):
             return s1_module.extract_features(loader)
 
+        # Final testing: official validation features choose probe regularization.
         stage1_scores = run_linear_probe(
-            _extract_s1, train_loader_sup, test_loader, fastsearch=False
+            _extract_s1,
+            train_loader_sup,
+            test_loader,
+            probe_val_loader=val_loader_sup,
+            fastsearch=False,
         )
         stage2_scores = run_linear_probe(
-            module2.extract_features, train_loader_sup, test_loader, fastsearch=False
+            module2.extract_features,
+            train_loader_sup,
+            test_loader,
+            probe_val_loader=val_loader_sup,
+            fastsearch=False,
         )
 
         row = Stage2ResultRow(
@@ -562,7 +731,7 @@ def _run_urfunny(cfg: DictConfig) -> None:
             variant=str(cfg.get("variant", _direction_label(objective))),
             stage1_checkpoint=stage1_init,
             stage1_checkpoint_sha256=ckpt_sha,
-            stage2_checkpoint=str(stage2_ckpt),
+            stage2_checkpoint=str(selected_checkpoint),
             asset_path=str(assets_path),
             direction=_direction_label(objective),
             sampler=geometry.sampler.value,
@@ -705,13 +874,14 @@ def main(cfg: DictConfig):
         return
 
     benchmark = str(cfg.get("benchmark", "urfunny")).lower()
-    if benchmark in {"urfunny", "humor", "ur-funny"}:
-        _run_urfunny(cfg)
-        return
-
-    raise NotImplementedError(
-        f"Unknown benchmark={benchmark!r}. Supported: urfunny (alias humor)."
-    )
+    try:
+        spec = get_affect_spec(benchmark)
+    except KeyError as e:
+        raise NotImplementedError(
+            f"Unknown benchmark={benchmark!r}. "
+            "Supported: urfunny|humor, mosi, mustard|sarcasm."
+        ) from e
+    _run_affect_benchmark(cfg, spec)
 
 
 if __name__ == "__main__":

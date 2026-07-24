@@ -96,30 +96,48 @@ python main_synfonce_stage2.py mode=train trainer.max_epochs=2
 
 Config: `configs/train_synfonce_stage2.yaml`, `configs/model/synfonce_stage2.yaml`.
 
-## UR-FUNNY (humor) benchmark
+## Affect benchmarks (UR-FUNNY / MOSI / MUSTARD)
 
-Additive adapter and config (does not change stage-one MultiBench):
+Shared bimodal vision–text path (does not change stage-one MultiBench):
 
 | Piece | Path |
 |-------|------|
-| Adapter | `adapters/multibench_affect.py` (`URFunnyPairedAdapter`) |
-| Stage-one reconstruct | `humor_stage1.py` |
+| Specs | `affect_specs.py` (`humor` / `mosi` / `sarcasm`) |
+| Adapter | `adapters/multibench_affect.py` (`AffectPairedAdapter`) |
+| Stage-one reconstruct | `affect_stage1.py` |
 | Checkpoint discovery | `checkpoint_discovery.py` |
-| Config | `configs/benchmark/synfonce_stage2_urfunny.yaml` |
-| Slurm scripts | `run_scripts/synfonce_stage2_urfunny_*.sh` |
+| Configs | `configs/benchmark/synfonce_stage2_{urfunny,mosi,mustard}.yaml` |
+| Slurm scripts | `run_scripts/synfonce_stage2_affect_*.sh` |
+
+Canonical assets path (always pass explicitly in scripts):
+
+```text
+${ROOT}/seed_${SEED}/assets/stage2_assets.pt
+```
 
 ```bash
-# Discover best-val InfMasking checkpoints
-python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=discover_ckpts
+# Example: MOSI text-conditioned pilot
+ROOT=/tmpdir/${USER}/runs/synfonce_stage2_mosi
+ASSETS=${ROOT}/seed_42/assets/stage2_assets.pt
+BASELINE=/tmpdir/${USER}/runs/infmasking_multibench_affective_baseline
 
-# Preprocess / train / test (vision–text, text-conditioned pilot)
-python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=preprocess seed=42
-python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=train seed=42
-python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=test seed=42
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mosi \
+  mode=preprocess seed=42 stage1_baseline_root="${BASELINE}" \
+  output_root="${ROOT}" stage2_assets_path="${ASSETS}"
+
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mosi \
+  mode=train seed=42 stage1_baseline_root="${BASELINE}" \
+  output_root="${ROOT}" stage2_assets_path="${ASSETS}" \
+  variant=text_conditioned objective.enabled_directions=[2]
+
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mosi \
+  mode=test seed=42 stage1_baseline_root="${BASELINE}" \
+  output_root="${ROOT}" stage2_assets_path="${ASSETS}" \
+  variant=text_conditioned objective.enabled_directions=[2]
 ```
 
 Direction 2 = condition on text (preferred pilot); direction 1 = vision;
-`[1,2]` = symmetric canonical result.
+`[1,2]` = symmetric canonical result. UR-FUNNY scripts remain as thin wrappers.
 
 ## Non-goals
 

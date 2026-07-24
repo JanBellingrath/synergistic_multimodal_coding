@@ -1,0 +1,14 @@
+# @package _global_
+# MOSI (internal alias: mosi) stage-two SynFoNCE benchmark config.
+# Vision width 20, text width 300 — do not reuse UR-FUNNY/MUSTARD vision encoders.
+#
+# Usage:
+#   python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mosi mode=preprocess seed=42
+
+defaults:
+  - synfonce_stage2_affect_base
+  - _self_
+
+name: SynFoNCEStage2MOSI
+benchmark: mosi
+output_root: /tmpdir/bellingr/runs/synfonce_stage2_mosi

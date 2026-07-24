@@ -1,4 +1,4 @@
-"""Discover best-validation InfMasking checkpoints for MultiBench humor."""
+"""Discover best-validation InfMasking checkpoints for Affect benchmarks."""
 
 from __future__ import annotations
 
@@ -9,32 +9,18 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Union
 
+from synfonce.stage2.affect_specs import (
+    AffectBenchmarkSpec,
+    HUMOR_SPEC,
+    get_affect_spec,
+    resolve_affect_alias,
+)
 from synfonce.stage2.assets import sha256_file
 
 ACC1_RE = re.compile(r"acc1=([0-9.]+)\.ckpt$")
 
-HUMOR_STAGE1_MODEL_CONFIG: Dict[str, Any] = {
-    "dataset_alias": "humor",
-    "modalities": ["vision", "text"],
-    "task": "binary_classification",
-    "vision_input_dim": 371,
-    "text_input_dim": 300,
-    "unimodal_hidden_dim": 40,
-    "max_seq_length": 50,
-    "positional_encoding": False,
-    "fusion": "concat",
-    "fusion_pool": "cls",
-    "fusion_dim": 40,
-    "fusion_heads": 8,
-    "fusion_layers": 1,
-    "fusion_dropout": 0,
-    "mask_ratio": 0.5,
-    "num_mask": 4,
-    "infmasking_temperature": 0.05,
-    "infmasking_mask_lambda": 2,
-    "infmasking_weights": [1, 1, 1, 1, 5],
-    "stage1_lr": 1e-3,
-}
+# Backward-compatible alias used by older tests / imports.
+HUMOR_STAGE1_MODEL_CONFIG: Dict[str, Any] = HUMOR_SPEC.to_model_config()
 
 
 @dataclass
@@ -46,6 +32,8 @@ class Stage1CheckpointManifest:
     repo_commit: str
     model_config: Dict[str, Any]
     run_dir: str
+    dataset_alias: str = "humor"
+    display_name: str = "UR-FUNNY"
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -84,15 +72,32 @@ def best_validation_checkpoint(run_dir: Path) -> Optional[Path]:
     return max(scored, key=lambda pa: pa[1])[0]
 
 
-def discover_humor_stage1_checkpoint(
+def discover_affect_stage1_checkpoint(
+    dataset_alias: str,
     seed: int,
     *,
     baseline_root: Union[str, Path],
+    spec: Optional[AffectBenchmarkSpec] = None,
     repo_root: Optional[Path] = None,
 ) -> Stage1CheckpointManifest:
-    """Locate seed-matched InfMasking humor best-val checkpoint."""
+    """Locate seed-matched InfMasking best-val checkpoint for an Affect dataset.
+
+    Expected layout::
+
+        ${BASELINE_ROOT}/InfMasking/${dataset_alias}/seed_${seed}/
+            logs/version_*/checkpoints/*acc1=*.ckpt
+    """
+    alias = resolve_affect_alias(dataset_alias)
+    if spec is None:
+        spec = get_affect_spec(alias)
+    elif spec.dataset_alias != alias:
+        raise ValueError(
+            f"spec.dataset_alias={spec.dataset_alias!r} does not match "
+            f"dataset_alias={alias!r}"
+        )
+
     baseline_root = Path(baseline_root)
-    run_dir = baseline_root / "InfMasking" / "humor" / f"seed_{int(seed)}"
+    run_dir = baseline_root / "InfMasking" / alias / f"seed_{int(seed)}"
     ckpt = best_validation_checkpoint(run_dir)
     if ckpt is None:
         raise FileNotFoundError(
@@ -107,8 +112,26 @@ def discover_humor_stage1_checkpoint(
         checkpoint_sha256=sha256_file(ckpt),
         validation_acc1=float(acc1),
         repo_commit=git_commit(repo_root),
-        model_config=dict(HUMOR_STAGE1_MODEL_CONFIG),
+        model_config=spec.to_model_config(),
         run_dir=str(run_dir.resolve()),
+        dataset_alias=alias,
+        display_name=spec.display_name,
+    )
+
+
+def discover_humor_stage1_checkpoint(
+    seed: int,
+    *,
+    baseline_root: Union[str, Path],
+    repo_root: Optional[Path] = None,
+) -> Stage1CheckpointManifest:
+    """Locate seed-matched InfMasking humor best-val checkpoint."""
+    return discover_affect_stage1_checkpoint(
+        "humor",
+        seed,
+        baseline_root=baseline_root,
+        spec=HUMOR_SPEC,
+        repo_root=repo_root,
     )
 
 
@@ -124,12 +147,22 @@ def discover_and_write_manifests(
     baseline_root: Path,
     output_dir: Path,
     repo_root: Optional[Path] = None,
+    dataset_alias: str = "humor",
+    spec: Optional[AffectBenchmarkSpec] = None,
 ) -> List[Stage1CheckpointManifest]:
     manifests = []
+    alias = resolve_affect_alias(dataset_alias)
     for seed in seeds:
-        m = discover_humor_stage1_checkpoint(
-            seed, baseline_root=baseline_root, repo_root=repo_root
+        m = discover_affect_stage1_checkpoint(
+            alias,
+            seed,
+            baseline_root=baseline_root,
+            spec=spec,
+            repo_root=repo_root,
         )
-        write_manifest(m, output_dir / f"stage1_seed_{seed}.json")
+        write_manifest(m, output_dir / f"stage1_{alias}_seed_{seed}.json")
+        # Humor-compatible filename for existing UR-FUNNY scripts.
+        if alias == "humor":
+            write_manifest(m, output_dir / f"stage1_seed_{seed}.json")
         manifests.append(m)
     return manifests

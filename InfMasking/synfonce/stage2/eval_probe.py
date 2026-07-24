@@ -11,8 +11,8 @@ from torch.utils.data import DataLoader, Sampler
 
 from evaluation.linear_probe import evaluate_linear_probe
 from synfonce.stage2.adapters.multibench_affect import (
-    URFunnyPairedAdapter,
-    URFunnySupervisedDataset,
+    AffectPairedAdapter,
+    AffectSupervisedDataset,
 )
 
 
@@ -21,7 +21,7 @@ class ExactLengthBatchSampler(Sampler[List[int]]):
 
     def __init__(
         self,
-        adapter: URFunnyPairedAdapter,
+        adapter: AffectPairedAdapter,
         batch_size: int,
         *,
         shuffle: bool = False,
@@ -68,21 +68,21 @@ class ExactLengthBatchSampler(Sampler[List[int]]):
 
 
 def make_supervised_loader(
-    adapter: URFunnyPairedAdapter,
+    adapter: AffectPairedAdapter,
     *,
     batch_size: int = 32,
     shuffle: bool = False,
     seed: int = 0,
     num_workers: int = 0,
 ) -> DataLoader:
-    ds = URFunnySupervisedDataset(adapter)
+    ds = AffectSupervisedDataset(adapter)
     sampler = ExactLengthBatchSampler(
         adapter, batch_size, shuffle=shuffle, seed=seed
     )
     return DataLoader(
         ds,
         batch_sampler=sampler,
-        collate_fn=URFunnySupervisedDataset.collate_exact_length,
+        collate_fn=AffectSupervisedDataset.collate_exact_length,
         num_workers=num_workers,
     )
 
@@ -92,23 +92,38 @@ def run_linear_probe(
     train_loader: DataLoader,
     eval_loader: DataLoader,
     *,
+    probe_val_loader: Optional[DataLoader] = None,
     use_sklearn: bool = False,
     fastsearch: bool = False,
     max_iter: int = 100,
+    combine_trainval: bool = True,
 ) -> Dict[str, float]:
-    """Fit probe on train features; score on ``eval_loader`` (val or test)."""
+    """Fit probe on train features; score on ``eval_loader`` (val or test).
+
+    During stage-two model selection, omit ``probe_val_loader`` so
+    regularization is tuned on a deterministic holdout from training and the
+    official validation split is used only as the selection metric.
+
+    During final testing, pass the official validation loader as
+    ``probe_val_loader`` so cost selection uses official val features and the
+    final classifier is refit on train+val before a single test evaluation.
+    """
     train_feats, train_labels = extract_fn(train_loader)
     eval_feats, eval_labels = extract_fn(eval_loader)
+    val_feats, val_labels = None, None
+    if probe_val_loader is not None:
+        val_feats, val_labels = extract_fn(probe_val_loader)
     scores = evaluate_linear_probe(
         train_feats=train_feats,
         train_labels=train_labels,
         test_feats=eval_feats,
         test_labels=eval_labels,
-        val_feats=None,
-        val_labels=None,
+        val_feats=val_feats,
+        val_labels=val_labels,
         use_sklearn=use_sklearn,
         fastsearch=fastsearch,
         max_iter=max_iter,
+        combine_trainval=combine_trainval,
         logging_level="WARNING",
     )
     return {k: float(v) for k, v in scores.items()}
@@ -120,12 +135,15 @@ class Stage2LinearProbeCallback(Callback):
     Fires at ``on_fit_start`` (initialization baseline) and each
     ``on_train_epoch_end``. Logs ``acc1`` for ModelCheckpoint monitoring.
     Never touches the test split.
+
+    Model selection uses train features with an internal holdout for probe
+    regularization, and scores on the official validation split.
     """
 
     def __init__(
         self,
-        train_adapter: URFunnyPairedAdapter,
-        val_adapter: URFunnyPairedAdapter,
+        train_adapter: AffectPairedAdapter,
+        val_adapter: AffectPairedAdapter,
         *,
         batch_size: int = 32,
         seed: int = 0,
@@ -149,14 +167,18 @@ class Stage2LinearProbeCallback(Callback):
         self.initial_val_acc1: Optional[float] = None
         self.best_val_acc1: float = float("-inf")
         self.best_epoch: int = -1
+        self.best_trained_val_acc1: float = float("-inf")
+        self.best_trained_epoch: int = -1
 
     def _probe(self, pl_module: LightningModule, *, epoch: int, tag: str) -> Dict[str, float]:
         was_training = pl_module.training
         pl_module.eval()
+        # Selection: holdout from train for regularization; official val for score.
         scores = run_linear_probe(
             pl_module.extract_features,
             self.train_loader,
             self.val_loader,
+            probe_val_loader=None,
             use_sklearn=self.use_sklearn,
             fastsearch=self.fastsearch,
             max_iter=self.max_iter,
@@ -168,11 +190,22 @@ class Stage2LinearProbeCallback(Callback):
         self.history.append(record)
         if tag == "init":
             self.initial_val_acc1 = acc1
-        if acc1 > self.best_val_acc1:
+        if tag == "epoch":
+            if acc1 > self.best_trained_val_acc1:
+                self.best_trained_val_acc1 = acc1
+                self.best_trained_epoch = int(epoch)
+        # Prefer init on ties: update overall best with >= only for init, else >
+        if tag == "init":
+            if acc1 >= self.best_val_acc1:
+                self.best_val_acc1 = acc1
+                self.best_epoch = int(epoch)
+        elif acc1 > self.best_val_acc1:
             self.best_val_acc1 = acc1
             self.best_epoch = int(epoch)
         print(f"Stage2 linear probe ({tag}, epoch={epoch}): acc1={acc1:.4f}")
-        if hasattr(pl_module, "log"):
+        # Lightning forbids self.log during on_fit_start; log only after epochs
+        # so ModelCheckpoint / EarlyStopping can monitor acc1.
+        if tag != "init" and hasattr(pl_module, "log"):
             pl_module.log("acc1", acc1, on_epoch=True, prog_bar=True, logger=True)
         return scores
 

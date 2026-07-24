@@ -1,0 +1,90 @@
+# @package _global_
+# Shared Affect stage-two SynFoNCE defaults (UR-FUNNY / MOSI / MUSTARD).
+# Thin benchmark configs override benchmark and output_root.
+
+defaults:
+  - _self_
+
+name: SynFoNCEStage2Affect
+
+seed: 42
+mode: train  # preprocess | train | test | discover_ckpts
+
+use_synthetic: false
+benchmark: urfunny
+
+# Stage-one InfMasking Affect baseline root (best-val acc1 checkpoints).
+# Override on Olympe / locally as needed.
+stage1_baseline_root: /tmpdir/bellingr/runs/infmasking_multibench_affective_baseline
+stage1_init_checkpoint: null
+resume_stage2_checkpoint: null
+# Canonical when null: ${output_root}/seed_${seed}/assets/stage2_assets.pt
+stage2_assets_path: null
+
+data_path: null  # resolve via dataset/catalog.json when null
+overwrite_assets: false
+cache_Z0: true
+
+output_root: /tmpdir/bellingr/runs/synfonce_stage2_urfunny
+variant: text_conditioned
+output_dir: null
+
+max_train_samples: null
+smoke: false
+
+trainer:
+  _target_: pytorch_lightning.Trainer
+  accelerator: auto
+  devices: 1
+  max_epochs: 30
+  precision: 32
+  enable_checkpointing: true
+  deterministic: false
+  log_every_n_steps: 10
+  num_sanity_val_steps: 0
+
+optim:
+  lr: 1.0e-4
+  weight_decay: 0.0
+
+batch_size: 32
+probe_batch_size: 32
+early_stopping_patience: 10
+
+model:
+  stage1_init_checkpoint: null
+  resume_stage2_checkpoint: null
+  stage2_assets_path: null
+
+# Stage-two objective only — do not copy stage-one InfMasking mask/temperature here.
+objective:
+  lambda_base: 0.0
+  lambda_syn: 1.0
+  beta_keep: 0.1
+  temperature: 0.05
+  enabled_directions: [2]  # text-conditioned pilot
+  direction_weights: [1.0, 1.0]
+  candidate_mode: copy_anchor
+  contrast_space: pre_projection
+
+geometry:
+  M: 64
+  K: 9
+  ess_target: 32.0
+  block_size: 1024
+  sampler: adaptive_kernel
+  pooling: masked_mean
+
+preprocess:
+  batch_size: 32
+  cache_Z0: true
+  M: 64
+  K: 9
+  ess_target: 32.0
+
+# Variant overrides (via CLI / runner scripts):
+#   vision_conditioned:    objective.enabled_directions=[1]
+#   symmetric:             objective.enabled_directions=[1,2]
+#   uniform_control:       geometry.sampler=uniform_eligible
+#   continuation_control:  variant=continuation_control
+#     → lambda_syn=0, lambda_base=1, beta_keep=0
