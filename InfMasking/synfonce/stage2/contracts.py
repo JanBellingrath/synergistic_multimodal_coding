@@ -65,7 +65,8 @@ class EncodedModality:
     """Post-adapter tokens or vectors for one modality."""
 
     tokens: torch.Tensor  # (B, L, D) or (B, D)
-    key_padding_mask: Optional[torch.Tensor] = None  # True = ignore / pad
+    # PyTorch key_padding_mask convention: True = ignored / pad.
+    key_padding_mask: Optional[torch.Tensor] = None
 
     @property
     def is_sequence(self) -> bool:
@@ -83,8 +84,13 @@ class NeighborhoodTables:
     bandwidths: torch.Tensor  # (N,) float
     realized_ess: torch.Tensor  # (N,) float
     eligible_sizes: torch.Tensor  # (N,) long
-    valid_anchor_mask: torch.Tensor  # (N,) bool
+    valid_anchor_mask: torch.Tensor  # (N,) bool — True iff >= K eligible neighbors
     ess_status: List[str]  # per-anchor status strings
+    # ESS target bookkeeping
+    requested_ess_target: torch.Tensor = field(default_factory=lambda: torch.zeros(0))
+    effective_ess_target: torch.Tensor = field(default_factory=lambda: torch.zeros(0))
+    ess_lower_bound: torch.Tensor = field(default_factory=lambda: torch.zeros(0))  # r_i
+    ess_upper_bound: torch.Tensor = field(default_factory=lambda: torch.zeros(0))  # m_i
 
 
 @dataclass
@@ -150,16 +156,27 @@ class PairedDatasetAdapter(Protocol):
 
     def collate_modality(self, modality: int, items: Sequence[Any]) -> Any: ...
 
-    def valid_token_mask(self, modality: int, batch: Any) -> Optional[torch.Tensor]:
-        """Optional padding / valid-token mask for a collated batch."""
+    def key_padding_mask(self, modality: int, batch: Any) -> Optional[torch.Tensor]:
+        """Optional PyTorch key_padding_mask for a collated batch.
+
+        Convention: ``True`` = ignored / pad token. Must be moved to the
+        token device by the caller/backend before fusion.
+        """
         ...
 
     def eligibility_key(self, index: int) -> Optional[Any]:
-        """Optional key grouping eligible neighbors (e.g. exact length)."""
+        """Optional key grouping eligible neighbors (e.g. exact length).
+
+        Distinct from :meth:`batch_compatibility_key`: eligibility controls
+        neighborhood membership; compatibility controls safe collation.
+        """
         ...
 
     def batch_compatibility_key(self, index: int) -> Optional[Any]:
-        """Optional key for homogeneous batching."""
+        """Optional key for homogeneous batching / safe padding.
+
+        Distinct from :meth:`eligibility_key`.
+        """
         ...
 
     def adapter_identity(self) -> Mapping[str, Any]:
@@ -173,8 +190,19 @@ class FrozenFusionBackend(Protocol):
 
     modality_names: Sequence[str]
 
-    def encode_modality(self, d: int, batch: Any) -> EncodedModality:
-        """d is 0-indexed. Returns post-adapter tokens/vectors + optional mask."""
+    def encode_modality(
+        self,
+        d: int,
+        batch: Any,
+        *,
+        key_padding_mask: Optional[torch.Tensor] = None,
+    ) -> EncodedModality:
+        """d is 0-indexed. Returns post-adapter tokens/vectors + optional mask.
+
+        If the encoder does not supply a mask, leave ``key_padding_mask`` as
+        ``None`` so the adapter can install its own. Do not invent an all-false
+        mask that would silently discard adapter padding information.
+        """
         ...
 
     def pool_conditioner(self, d: int, encoded: EncodedModality) -> torch.Tensor:
@@ -224,6 +252,10 @@ class BatchInvarianceError(RuntimeError):
 
 class AssetValidationError(RuntimeError):
     """Raised when a stage-two asset fails validation."""
+
+
+class CheckpointProvenanceError(RuntimeError):
+    """Raised when stage-one checkpoint identity does not match the asset or backend."""
 
 
 @dataclass

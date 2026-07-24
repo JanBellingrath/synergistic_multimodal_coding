@@ -3,12 +3,16 @@
 Computes frozen unimodal conditioners C_d from a stage-one checkpoint,
 builds adaptive-kernel top-M neighborhoods on the training split only,
 and writes a versioned self-validating asset.
+
+Results are always stored in original dataset index order. When exact-length
+homogeneous batching groups indices by compatibility key, encodings are
+scattered back to their original positions before concatenation.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -21,6 +25,7 @@ from synfonce.stage2.contracts import (
     SCHEMA_VERSION,
     BatchInvarianceError,
     BatchInvariancePolicy,
+    CheckpointProvenanceError,
     FrozenFusionBackend,
     PairedDatasetAdapter,
     PoolingConfig,
@@ -29,6 +34,30 @@ from synfonce.stage2.contracts import (
 )
 from synfonce.stage2.diagnostics import geometry_report
 from synfonce.stage2.geometry import build_neighborhood_tables, pool_and_normalize
+
+
+def _install_adapter_mask(
+    adapter: PairedDatasetAdapter,
+    modality: int,
+    batch: Any,
+    enc,
+    device: str,
+):
+    """Install adapter key_padding_mask when the backend left it None."""
+    if enc.key_padding_mask is not None:
+        return enc
+    # Prefer unambiguous key_padding_mask; fall back to legacy name if present.
+    mask = None
+    if hasattr(adapter, "key_padding_mask"):
+        mask = adapter.key_padding_mask(modality, batch)
+    elif hasattr(adapter, "valid_token_mask"):
+        # Legacy name — treated as key_padding_mask (True = pad / ignore).
+        mask = adapter.valid_token_mask(modality, batch)  # type: ignore[attr-defined]
+    if mask is not None:
+        enc.key_padding_mask = mask.to(device if not isinstance(device, torch.device) else device)
+        if enc.tokens is not None and enc.key_padding_mask.device != enc.tokens.device:
+            enc.key_padding_mask = enc.key_padding_mask.to(enc.tokens.device)
+    return enc
 
 
 @torch.no_grad()
@@ -41,61 +70,71 @@ def encode_conditioners(
     pooling: PoolingConfig = PoolingConfig.MASKED_MEAN,
     cache_Z0: bool = True,
 ) -> Dict[str, torch.Tensor]:
-    """Encode C_1, C_2 and optionally Z^0 for the full adapter (train split)."""
-    backend.eval_frozen_modules() if hasattr(backend, "eval_frozen_modules") else None
+    """Encode C_1, C_2 and optionally Z^0 for the full adapter (train split).
+
+    Outputs are always aligned with dataset indices ``0 … N-1``.
+    """
+    if hasattr(backend, "eval_frozen_modules"):
+        backend.eval_frozen_modules()
     if hasattr(backend, "eval"):
         backend.eval()  # type: ignore[operator]
 
     n = len(adapter)
-    C1_list: List[torch.Tensor] = []
-    C2_list: List[torch.Tensor] = []
-    Z0_list: List[torch.Tensor] = []
+    C1 = torch.empty(n, 0)  # filled after first batch
+    C2 = torch.empty(n, 0)
+    Z0: Optional[torch.Tensor] = None
+    filled = torch.zeros(n, dtype=torch.bool)
 
-    # Enforce batch-invariance policy presence for ragged data.
     policy = adapter.batch_invariance_policy
     if policy is None:
         raise BatchInvarianceError("Adapter must declare batch_invariance_policy")
+
+    def _scatter(indices: Sequence[int], c1, c2, z0):
+        nonlocal C1, C2, Z0
+        idx = torch.tensor(list(indices), dtype=torch.long)
+        if C1.numel() == 0:
+            C1 = torch.zeros(n, c1.shape[-1], dtype=c1.dtype)
+            C2 = torch.zeros(n, c2.shape[-1], dtype=c2.dtype)
+            if cache_Z0 and z0 is not None:
+                Z0 = torch.zeros(n, z0.shape[-1], dtype=z0.dtype)
+        C1[idx] = c1
+        C2[idx] = c2
+        if cache_Z0 and z0 is not None and Z0 is not None:
+            Z0[idx] = z0
+        filled[idx] = True
 
     for start in range(0, n, batch_size):
         stop = min(start + batch_size, n)
         indices = list(range(start, stop))
 
-        # Homogeneous batching check when required.
         if policy == BatchInvariancePolicy.EXACT_LENGTH_HOMOGENEOUS_BATCHES:
             keys = [adapter.batch_compatibility_key(i) for i in indices]
             if any(k is None for k in keys):
                 raise BatchInvarianceError(
                     "exact_length_homogeneous_batches requires batch_compatibility_key"
                 )
-            if len(set(keys)) != 1:
-                # Process per-key sub-batches
-                by_key: Dict[Any, List[int]] = {}
-                for i, k in zip(indices, keys):
-                    by_key.setdefault(k, []).append(i)
-                for sub in by_key.values():
-                    c1, c2, z0 = _encode_index_batch(
-                        adapter, backend, sub, device=device, pooling=pooling, cache_Z0=cache_Z0
-                    )
-                    C1_list.append(c1)
-                    C2_list.append(c2)
-                    if z0 is not None:
-                        Z0_list.append(z0)
-                continue
+            by_key: Dict[Any, List[int]] = {}
+            for i, k in zip(indices, keys):
+                by_key.setdefault(k, []).append(i)
+            for sub in by_key.values():
+                c1, c2, z0 = _encode_index_batch(
+                    adapter, backend, sub, device=device, pooling=pooling, cache_Z0=cache_Z0
+                )
+                _scatter(sub, c1, c2, z0)
+            continue
 
         c1, c2, z0 = _encode_index_batch(
             adapter, backend, indices, device=device, pooling=pooling, cache_Z0=cache_Z0
         )
-        C1_list.append(c1)
-        C2_list.append(c2)
-        if z0 is not None:
-            Z0_list.append(z0)
+        _scatter(indices, c1, c2, z0)
 
-    out: Dict[str, torch.Tensor] = {
-        "C1": torch.cat(C1_list, dim=0).cpu(),
-        "C2": torch.cat(C2_list, dim=0).cpu(),
-    }
-    if cache_Z0 and Z0_list:
-        out["Z0"] = torch.cat(Z0_list, dim=0).cpu()
+    if not bool(filled.all()):
+        missing = (~filled).nonzero(as_tuple=False).view(-1).tolist()
+        raise RuntimeError(f"Failed to encode all samples; missing indices: {missing[:20]}")
+
+    out: Dict[str, torch.Tensor] = {"C1": C1.cpu(), "C2": C2.cpu()}
+    if cache_Z0 and Z0 is not None:
+        out["Z0"] = Z0.cpu()
     return out
 
 
@@ -108,6 +147,15 @@ def _encode_index_batch(
     pooling: PoolingConfig,
     cache_Z0: bool,
 ):
+    # Enforce homogeneous compatibility within this sub-batch.
+    policy = adapter.batch_invariance_policy
+    if policy == BatchInvariancePolicy.EXACT_LENGTH_HOMOGENEOUS_BATCHES:
+        keys = {adapter.batch_compatibility_key(i) for i in indices}
+        if len(keys) != 1:
+            raise BatchInvarianceError(
+                f"Refusing to collate incompatible batch_compatibility_keys: {keys}"
+            )
+
     x1s, x2s = [], []
     for i in indices:
         a, b = adapter.load_unaugmented(i)
@@ -120,22 +168,45 @@ def _encode_index_batch(
     if isinstance(batch2, torch.Tensor):
         batch2 = batch2.to(device)
 
-    h1 = backend.encode_modality(0, batch1)
-    h2 = backend.encode_modality(1, batch2)
-    # Attach adapter masks if backend did not supply them.
-    if h1.key_padding_mask is None:
-        m1 = adapter.valid_token_mask(0, batch1)
-        if m1 is not None:
-            h1.key_padding_mask = m1.to(device)
-    if h2.key_padding_mask is None:
-        m2 = adapter.valid_token_mask(1, batch2)
-        if m2 is not None:
-            h2.key_padding_mask = m2.to(device)
+    # Resolve adapter masks first, then pass into backend so InfFusion does not
+    # invent an all-false mask that would hide them.
+    m1 = None
+    m2 = None
+    if hasattr(adapter, "key_padding_mask"):
+        m1 = adapter.key_padding_mask(0, batch1)
+        m2 = adapter.key_padding_mask(1, batch2)
+    elif hasattr(adapter, "valid_token_mask"):
+        m1 = adapter.valid_token_mask(0, batch1)  # type: ignore[attr-defined]
+        m2 = adapter.valid_token_mask(1, batch2)  # type: ignore[attr-defined]
+    if m1 is not None:
+        m1 = m1.to(device)
+    if m2 is not None:
+        m2 = m2.to(device)
+
+    h1 = backend.encode_modality(0, batch1, key_padding_mask=m1)
+    h2 = backend.encode_modality(1, batch2, key_padding_mask=m2)
+    # If the encoder invented nothing (None), install the adapter mask.
+    h1 = _install_adapter_mask(adapter, 0, batch1, h1, device)
+    h2 = _install_adapter_mask(adapter, 1, batch2, h2, device)
 
     c1 = pool_and_normalize(h1, pooling=pooling)
     c2 = pool_and_normalize(h2, pooling=pooling)
     z0 = backend.fuse_encoded(h1, h2) if cache_Z0 else None
     return c1.cpu(), c2.cpu(), (z0.detach().cpu() if z0 is not None else None)
+
+
+def state_dict_sha256(module: torch.nn.Module) -> str:
+    """Hash of a module's state_dict (proves which weights are loaded)."""
+    import hashlib
+    h = hashlib.sha256()
+    for k, v in sorted(module.state_dict().items(), key=lambda kv: kv[0]):
+        h.update(k.encode("utf-8"))
+        h.update(v.detach().cpu().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
+# Back-compat alias used by the entrypoint.
+_state_dict_sha256 = state_dict_sha256
 
 
 def build_stage2_assets(
@@ -149,11 +220,26 @@ def build_stage2_assets(
     device: str = "cpu",
     cache_Z0: bool = True,
     repo_root: Optional[str | Path] = None,
+    require_loaded_weights: bool = True,
+    backend_state_sha256: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Full preprocessing pipeline → versioned asset on disk."""
+    """Full preprocessing pipeline → versioned asset on disk.
+
+    ``require_loaded_weights``: if True, refuse to build assets unless the
+    caller provides ``backend_state_sha256`` proving the backend currently
+    holds the stage-one weights (not a randomly initialized model).
+    """
     geometry = geometry or Stage2GeometryConfig()
     stage1_checkpoint_path = Path(stage1_checkpoint_path)
     ckpt_sha = sha256_file(stage1_checkpoint_path)
+
+    if require_loaded_weights and not backend_state_sha256:
+        raise CheckpointProvenanceError(
+            "build_stage2_assets requires backend_state_sha256 proving the "
+            "backend was loaded from the stage-one checkpoint before encoding. "
+            "Load weights with strict=True, then pass "
+            "backend_state_sha256=state_dict_sha256(backend)."
+        )
 
     encoded = encode_conditioners(
         adapter,
@@ -167,9 +253,8 @@ def build_stage2_assets(
     Z0 = encoded.get("Z0")
 
     elig1 = [adapter.eligibility_key(i) for i in range(len(adapter))]
-    elig2 = list(elig1)  # same index space; modality-specific overrides possible later
+    elig2 = list(elig1)
 
-    # If all None, treat as unconstrained.
     if all(k is None for k in elig1):
         elig1 = None
         elig2 = None
@@ -217,6 +302,7 @@ def build_stage2_assets(
         diagnostics=diag,
         extra={
             "stage1_checkpoint_path_basename": stage1_checkpoint_path.name,
+            "backend_state_sha256": backend_state_sha256,
         },
     )
 
@@ -238,6 +324,8 @@ def build_stage2_assets(
         "tables_mod1": tables1,
         "tables_mod2": tables2,
         "Z0": Z0,
+        "stage1_checkpoint_sha256": ckpt_sha,
+        "backend_state_sha256": backend_state_sha256,
     }
 
 
@@ -256,6 +344,14 @@ def assert_batch_invariance(
     from synfonce.stage2.geometry import pool_and_normalize as _pool
 
     def _run(indices: Sequence[int], target_pos: int):
+        # Compatibility check for exact-length policy.
+        policy = adapter.batch_invariance_policy
+        if policy == BatchInvariancePolicy.EXACT_LENGTH_HOMOGENEOUS_BATCHES:
+            keys = {adapter.batch_compatibility_key(i) for i in indices}
+            if len(keys) != 1:
+                raise BatchInvarianceError(
+                    f"Test batch has mixed compatibility keys: {keys}"
+                )
         x1s, x2s = [], []
         for i in indices:
             a, b = adapter.load_unaugmented(i)
@@ -269,6 +365,8 @@ def assert_batch_invariance(
             b2 = b2.to(device)
         h1 = backend.encode_modality(0, b1)
         h2 = backend.encode_modality(1, b2)
+        h1 = _install_adapter_mask(adapter, 0, b1, h1, device)
+        h2 = _install_adapter_mask(adapter, 1, b2, h2, device)
         c1 = _pool(h1, pooling=pooling)
         c2 = _pool(h2, pooling=pooling)
         z0 = backend.fuse_encoded(h1, h2)

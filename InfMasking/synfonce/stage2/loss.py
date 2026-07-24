@@ -6,18 +6,20 @@ Default contrast space is pre-projection fused Z.
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-_NEG_INF = -1.0e9
-
-
 def _normalize(z: torch.Tensor) -> torch.Tensor:
     return F.normalize(z, dim=-1)
+
+
+def _neg_inf(dtype: torch.dtype) -> float:
+    """True −∞ for the dtype (safe under FP16; avoids −1e9 overflow)."""
+    return float(torch.finfo(dtype if dtype.is_floating_point else torch.float32).min)
 
 
 def _directional_structured_loss(
@@ -27,11 +29,20 @@ def _directional_structured_loss(
     temperature: float,
     candidate_mask: Optional[torch.Tensor] = None,  # (B, C) True=valid
 ) -> Dict[str, torch.Tensor]:
-    B, C, D = z_keys.shape
-    # logits[b, k] = <q_b, key_{b,k}> / tau
+    B, C, _D = z_keys.shape
     logits = (z_keys * z_query.unsqueeze(1)).sum(dim=-1) / temperature  # (B, C)
+    neg = _neg_inf(logits.dtype)
+
     if candidate_mask is not None:
-        logits = logits.masked_fill(~candidate_mask, _NEG_INF)
+        # Positives must be valid.
+        arange_b = torch.arange(B, device=z_query.device)
+        pos_valid = candidate_mask[arange_b, positive_index]
+        if not bool(pos_valid.all()):
+            bad = (~pos_valid).nonzero(as_tuple=False).view(-1).tolist()
+            raise ValueError(
+                f"Positive candidates are masked invalid for anchors {bad}"
+            )
+        logits = logits.masked_fill(~candidate_mask, neg)
 
     arange_b = torch.arange(B, device=z_query.device)
     pos_logits = logits[arange_b, positive_index]
@@ -44,7 +55,9 @@ def _directional_structured_loss(
         if candidate_mask is not None:
             neg_mask = neg_mask & candidate_mask
         n_neg = neg_mask.sum(dim=1).clamp_min(1)
-        mean_neg = (logits.masked_fill(~neg_mask, 0.0).sum(dim=1) / n_neg.float())
+        # Use finite logits only for mean-neg diagnostic
+        finite_logits = logits.masked_fill(~neg_mask, 0.0)
+        mean_neg = finite_logits.sum(dim=1) / n_neg.float()
         score_gap = (pos_logits - mean_neg).mean()
         pred = logits.argmax(dim=1)
         acc = (pred == positive_index).float().mean() * 100.0
@@ -73,11 +86,24 @@ def structured_synfonce_direction(
     prefix: str = "d",
 ) -> Dict[str, torch.Tensor]:
     """Symmetric structured loss for one conditioning direction."""
+    if z_view1.shape[0] == 0:
+        zero = z_view1.new_zeros(())
+        return {
+            "loss": zero,
+            f"{prefix}_forward": zero.detach(),
+            f"{prefix}_reverse": zero.detach(),
+            f"{prefix}_acc": zero.detach(),
+            f"{prefix}_score_gap": zero.detach(),
+            f"{prefix}_pos_logit": zero.detach(),
+            f"{prefix}_mean_neg_logit": zero.detach(),
+            f"{prefix}_n_candidates": zero.detach(),
+        }
+
     z1 = _normalize(z_view1)
     z2 = _normalize(z_view2)
     B = z1.shape[0]
     arange_b = torch.arange(B, device=z1.device)
-    q1 = z1[arange_b, positive_index]  # (B, D)
+    q1 = z1[arange_b, positive_index]
     q2 = z2[arange_b, positive_index]
 
     fwd = _directional_structured_loss(q1, z2, positive_index, temperature, candidate_mask)
@@ -96,14 +122,7 @@ def structured_synfonce_direction(
 
 
 class StructuredSynFoNCELoss(nn.Module):
-    """Multi-direction structured SynFoNCE.
-
-    Args:
-        temperature: shared default temperature.
-        temperatures: optional per-direction temperatures ``(tau_1, tau_2)``.
-        direction_weights: optional ``(α_1, α_2)``; renormalized over enabled dirs.
-        enabled_directions: 1-indexed modality directions, e.g. ``(1, 2)``.
-    """
+    """Multi-direction structured SynFoNCE."""
 
     def __init__(
         self,
@@ -120,10 +139,10 @@ class StructuredSynFoNCELoss(nn.Module):
         if any(d not in (1, 2) for d in self.enabled_directions):
             raise ValueError("enabled_directions must be subset of {1, 2}")
 
-    def _alpha(self) -> Dict[int, float]:
-        enabled = list(self.enabled_directions)
+    def _alpha(self, present: Sequence[int]) -> Dict[int, float]:
+        enabled = [d for d in self.enabled_directions if d in present]
         if not enabled:
-            raise ValueError("At least one conditioning direction must be enabled")
+            return {}
         if self.direction_weights is None:
             w = {d: 1.0 for d in enabled}
         else:
@@ -148,15 +167,32 @@ class StructuredSynFoNCELoss(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         """Compute weighted multi-direction loss.
 
-        ``directions[d]`` must contain:
-            ``z_view1``, ``z_view2``, ``positive_index``, optional ``candidate_mask``.
+        Directions with ``B_d = 0`` (empty tensors) are skipped and weights
+        renormalized over remaining directions.
         """
-        alphas = self._alpha()
-        total = None
-        out: Dict[str, torch.Tensor] = {}
+        present = []
         for d in self.enabled_directions:
             if d not in directions:
-                raise KeyError(f"Missing direction {d} in loss inputs")
+                continue
+            z1 = directions[d]["z_view1"]
+            if z1.shape[0] > 0:
+                present.append(d)
+
+        out: Dict[str, torch.Tensor] = {}
+        if not present:
+            # All directions empty — return zero loss on a safe device.
+            device = torch.device("cpu")
+            for d in self.enabled_directions:
+                if d in directions:
+                    device = directions[d]["z_view1"].device
+                    break
+            zero = torch.zeros((), device=device)
+            out["loss"] = zero
+            return out
+
+        alphas = self._alpha(present)
+        total = None
+        for d in present:
             pack = directions[d]
             prefix = f"syn_L{d}"
             d_out = structured_synfonce_direction(

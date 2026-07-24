@@ -4,16 +4,23 @@ Modes:
   - copy_anchor: same conditioned H_{d,i} for every candidate in the row
   - real_pair: each candidate uses its own conditioned representation
   - prototype: interface only; raises unless shape-compatible averaging is declared
+
+Eligibility (neighborhood membership) and batch compatibility (safe collation)
+are distinct. Encoding/fusion groups by ``batch_compatibility_key``, never
+assuming eligibility implies compatibility.
 """
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import torch
 
 from synfonce.stage2.contracts import (
+    BatchInvarianceError,
+    BatchInvariancePolicy,
     CandidateMode,
     EncodedModality,
     FrozenFusionBackend,
@@ -35,7 +42,6 @@ class CandidateBatch:
     candidate_mask: Optional[torch.Tensor] = None
     conditioning_direction: int = 1  # 1-indexed
     mode: CandidateMode = CandidateMode.COPY_ANCHOR
-    # Optional tensors for leakage asserts
     conditioned_tokens_view1: Optional[torch.Tensor] = None  # (B, C, L, D)
     conditioned_masks_view1: Optional[torch.Tensor] = None
 
@@ -48,10 +54,7 @@ def permute_candidates(
     sample_ids: Sequence[Union[int, str]],
     conditioning_direction: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Independently permute candidate columns per anchor.
-
-    Returns ``(permuted_ids, positive_index)``.
-    """
+    """Independently permute candidate columns per anchor."""
     B, C = candidate_ids.shape
     out = candidate_ids.clone()
     pos = torch.zeros(B, dtype=torch.long)
@@ -65,15 +68,32 @@ def permute_candidates(
         g = torch_generator(seed)
         perm = torch.randperm(C, generator=g)
         out[b] = candidate_ids[b, perm]
-        # positive was at 0
         pos[b] = int((perm == 0).nonzero(as_tuple=False).item())
     return out, pos
 
 
-def _encode_ids(
+def _adapter_key_padding_mask(
+    adapter: PairedDatasetAdapter, modality: int, batch: Any
+) -> Optional[torch.Tensor]:
+    if hasattr(adapter, "key_padding_mask"):
+        return adapter.key_padding_mask(modality, batch)
+    if hasattr(adapter, "valid_token_mask"):
+        # Legacy alias: True = pad / ignore.
+        return adapter.valid_token_mask(modality, batch)  # type: ignore[attr-defined]
+    return None
+
+
+def _device_of(backend: FrozenFusionBackend) -> torch.device:
+    try:
+        return next(backend.parameters()).device  # type: ignore[attr-defined]
+    except Exception:
+        return torch.device("cpu")
+
+
+def _encode_ids_grouped(
     adapter: PairedDatasetAdapter,
     backend: FrozenFusionBackend,
-    modality: int,  # 0-indexed
+    modality: int,
     ids: Sequence[int],
     *,
     unaugmented: bool,
@@ -83,7 +103,19 @@ def _encode_ids(
     slot_offset: int = 0,
     detach: bool = True,
 ) -> EncodedModality:
-    items = []
+    """Encode ids grouped by batch_compatibility_key, then scatter back.
+
+    Does not assume eligibility_key == batch_compatibility_key.
+    """
+    if len(ids) == 0:
+        raise ValueError("empty id list")
+
+    device = _device_of(backend)
+    policy = adapter.batch_invariance_policy
+
+    # Build per-id items and compatibility keys.
+    items: List[Any] = []
+    keys: List[Any] = []
     for s, idx in enumerate(ids):
         x1, x2 = adapter.load_unaugmented(int(idx))
         x = x1 if modality == 0 else x2
@@ -98,42 +130,179 @@ def _encode_ids(
             )
             x = adapter.augment_modality(modality, x, seed=seed)
         items.append(x)
-    batch = adapter.collate_modality(modality, items)
-    if isinstance(batch, torch.Tensor):
-        # Keep on same device as backend parameters when possible.
-        try:
-            param = next(backend.parameters())  # type: ignore[attr-defined]
-            batch = batch.to(param.device)
-        except Exception:
-            pass
+        keys.append(adapter.batch_compatibility_key(int(idx)))
+
+    if policy == BatchInvariancePolicy.EXACT_LENGTH_HOMOGENEOUS_BATCHES:
+        if any(k is None for k in keys):
+            raise BatchInvarianceError(
+                "exact_length_homogeneous_batches requires batch_compatibility_key"
+            )
+        groups: Dict[Any, List[int]] = defaultdict(list)
+        for local_i, k in enumerate(keys):
+            groups[k].append(local_i)
+    else:
+        groups = {"__all__": list(range(len(ids)))}
+
+    # Probe first group for shapes.
+    token_slots: List[Optional[torch.Tensor]] = [None] * len(ids)
+    mask_slots: List[Optional[torch.Tensor]] = [None] * len(ids)
+
     ctx = torch.no_grad() if detach else torch.enable_grad()
     with ctx:
-        enc = backend.encode_modality(modality, batch)
-        if detach:
-            enc = EncodedModality(
-                tokens=enc.tokens.detach(),
-                key_padding_mask=(
-                    None
-                    if enc.key_padding_mask is None
-                    else enc.key_padding_mask.detach()
+        for _, local_idxs in groups.items():
+            sub_items = [items[i] for i in local_idxs]
+            batch = adapter.collate_modality(modality, sub_items)
+            if isinstance(batch, torch.Tensor):
+                batch = batch.to(device)
+            mask = _adapter_key_padding_mask(adapter, modality, batch)
+            if mask is not None:
+                mask = mask.to(device)
+            enc = backend.encode_modality(modality, batch, key_padding_mask=mask)
+            # If backend left mask None, install adapter mask.
+            if enc.key_padding_mask is None and mask is not None:
+                enc = EncodedModality(
+                    tokens=enc.tokens,
+                    key_padding_mask=mask.to(enc.tokens.device),
+                )
+            tok = enc.tokens.detach() if detach else enc.tokens
+            m = None
+            if enc.key_padding_mask is not None:
+                m = enc.key_padding_mask.detach() if detach else enc.key_padding_mask
+                if m.device != tok.device:
+                    m = m.to(tok.device)
+            for j, local_i in enumerate(local_idxs):
+                token_slots[local_i] = tok[j]
+                mask_slots[local_i] = None if m is None else m[j]
+
+    return _stack_encoded_slots(token_slots, mask_slots)
+
+
+def _stack_encoded_slots(
+    token_slots: List[Optional[torch.Tensor]],
+    mask_slots: List[Optional[torch.Tensor]],
+) -> EncodedModality:
+    """Stack per-sample tokens; pad post-encode when lengths differ."""
+    tokens_list = [t for t in token_slots if t is not None]
+    if not tokens_list:
+        raise ValueError("No encoded tokens to stack")
+    if tokens_list[0].ndim == 1:
+        # Vector tokens (B, D) path — no sequence dim.
+        return EncodedModality(tokens=torch.stack(tokens_list, dim=0), key_padding_mask=None)
+
+    lengths = [int(t.shape[0]) for t in tokens_list]
+    max_L = max(lengths)
+    D = tokens_list[0].shape[-1]
+    device = tokens_list[0].device
+    dtype = tokens_list[0].dtype
+    need_pad = any(L != max_L for L in lengths)
+
+    if not need_pad:
+        tokens = torch.stack(tokens_list, dim=0)
+        if mask_slots[0] is not None:
+            key_mask = torch.stack([m for m in mask_slots if m is not None], dim=0)
+        else:
+            key_mask = None
+        return EncodedModality(tokens=tokens, key_padding_mask=key_mask)
+
+    # Post-encode pad only (unimodal already ran on true length).
+    out = torch.zeros(len(tokens_list), max_L, D, device=device, dtype=dtype)
+    key_mask = torch.ones(len(tokens_list), max_L, device=device, dtype=torch.bool)
+    for i, t in enumerate(tokens_list):
+        L = int(t.shape[0])
+        out[i, :L] = t
+        if mask_slots[i] is not None:
+            key_mask[i, :L] = mask_slots[i].bool()
+        else:
+            key_mask[i, :L] = False
+    return EncodedModality(tokens=out, key_padding_mask=key_mask)
+
+
+def _effective_seq_len(tokens: torch.Tensor, mask: Optional[torch.Tensor]) -> int:
+    """True sequence length for one sample (tokens: L×D or D)."""
+    if tokens.ndim == 1:
+        return 1
+    if mask is None:
+        return int(tokens.shape[0])
+    valid = (~mask.bool()).nonzero(as_tuple=False)
+    if valid.numel() == 0:
+        return 0
+    return int(valid[-1].item()) + 1
+
+
+def _fuse_flat_chunked(
+    backend: FrozenFusionBackend,
+    h_left: EncodedModality,
+    h_right: EncodedModality,
+    *,
+    chunk_size: int = 0,
+) -> torch.Tensor:
+    """Fuse encoded pairs, grouping by (L_left, L_right) when lengths differ.
+
+    Within a length-pair group, optional ``chunk_size`` further batches fusion.
+    Gradients are preserved.
+    """
+    n = h_left.tokens.shape[0]
+    if n == 0:
+        return h_left.tokens.new_zeros((0, 0))
+
+    # Vector path (no sequence dim).
+    if h_left.tokens.ndim == 2 and h_right.tokens.ndim == 2:
+        if chunk_size <= 0 or chunk_size >= n:
+            return backend.fuse_encoded(h_left, h_right)
+        outs = []
+        for start in range(0, n, chunk_size):
+            stop = min(start + chunk_size, n)
+            outs.append(
+                backend.fuse_encoded(
+                    EncodedModality(h_left.tokens[start:stop], None),
+                    EncodedModality(h_right.tokens[start:stop], None),
+                )
+            )
+        return torch.cat(outs, dim=0)
+
+    # Group by ordered pair of effective sequence lengths.
+    groups: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+    for i in range(n):
+        m_l = None if h_left.key_padding_mask is None else h_left.key_padding_mask[i]
+        m_r = None if h_right.key_padding_mask is None else h_right.key_padding_mask[i]
+        L_l = _effective_seq_len(h_left.tokens[i], m_l)
+        L_r = _effective_seq_len(h_right.tokens[i], m_r)
+        groups[(L_l, L_r)].append(i)
+
+    out = [None] * n  # type: ignore[var-annotated]
+    for (L_l, L_r), idxs in groups.items():
+        # Slice to true lengths so fusion never sees cross-length padding.
+        left_toks = torch.stack([h_left.tokens[i, :L_l] for i in idxs], dim=0)
+        right_toks = torch.stack([h_right.tokens[i, :L_r] for i in idxs], dim=0)
+        left_mask = None
+        right_mask = None
+        if h_left.key_padding_mask is not None:
+            left_mask = torch.stack(
+                [h_left.key_padding_mask[i, :L_l] for i in idxs], dim=0
+            )
+        if h_right.key_padding_mask is not None:
+            right_mask = torch.stack(
+                [h_right.key_padding_mask[i, :L_r] for i in idxs], dim=0
+            )
+
+        sub_n = len(idxs)
+        step = sub_n if chunk_size <= 0 else min(chunk_size, sub_n)
+        for start in range(0, sub_n, step):
+            stop = min(start + step, sub_n)
+            z = backend.fuse_encoded(
+                EncodedModality(
+                    left_toks[start:stop],
+                    None if left_mask is None else left_mask[start:stop],
+                ),
+                EncodedModality(
+                    right_toks[start:stop],
+                    None if right_mask is None else right_mask[start:stop],
                 ),
             )
-    mask = adapter.valid_token_mask(modality, batch)
-    if mask is not None and enc.key_padding_mask is None:
-        enc.key_padding_mask = mask
-    return enc
+            for j, local in enumerate(range(start, stop)):
+                out[idxs[local]] = z[j]
 
-
-def _repeat_encoded(enc: EncodedModality, C: int) -> EncodedModality:
-    tokens = enc.tokens.unsqueeze(1).expand(-1, C, *enc.tokens.shape[1:]).contiguous()
-    # Flatten to (B*C, ...) for fusion, caller handles reshape.
-    B = enc.tokens.shape[0]
-    flat_tokens = tokens.view(B * C, *enc.tokens.shape[1:])
-    flat_mask = None
-    if enc.key_padding_mask is not None:
-        m = enc.key_padding_mask.unsqueeze(1).expand(-1, C, *enc.key_padding_mask.shape[1:])
-        flat_mask = m.contiguous().view(B * C, *enc.key_padding_mask.shape[1:])
-    return EncodedModality(tokens=flat_tokens, key_padding_mask=flat_mask)
+    return torch.stack(out, dim=0)
 
 
 def fuse_candidates_for_direction(
@@ -147,14 +316,28 @@ def fuse_candidates_for_direction(
     experiment_seed: int,
     epoch: int,
     sample_ids: Sequence[Union[int, str]],
-    chunk_size: int = 0,
+    chunk_size: int = 32,
     supports_prototype: bool = False,
 ) -> CandidateBatch:
-    """Build permuted structured candidate fusions for both views."""
+    """Build permuted structured candidate fusions for both views.
+
+    Fusion is batched over the flattened ``(B·C)`` candidates (chunked by
+    ``chunk_size``), not one call per ``(b, c)``.
+    """
     if mode == CandidateMode.PROTOTYPE and not supports_prototype:
         raise UnsupportedCandidateModeError(
             "prototype mode requires shape-compatible tokenwise averaging "
             "declared by the dataset/backend; refusing singleton pooled fake"
+        )
+    if len(anchors) == 0:
+        empty = torch.zeros(0, candidate_ids_raw.shape[1] if candidate_ids_raw.ndim == 2 else 0, 0)
+        return CandidateBatch(
+            z_view1=empty,
+            z_view2=empty,
+            positive_index=torch.zeros(0, dtype=torch.long),
+            candidate_ids=candidate_ids_raw.new_zeros((0, 0)),
+            conditioning_direction=conditioning_direction,
+            mode=mode,
         )
 
     permuted_ids, positive_index = permute_candidates(
@@ -165,143 +348,97 @@ def fuse_candidates_for_direction(
         conditioning_direction=conditioning_direction,
     )
     B, C = permuted_ids.shape
-    cond_mod = conditioning_direction - 1  # 0-indexed
+    cond_mod = conditioning_direction - 1
     other_mod = 1 - cond_mod
+    flat_ids = [int(x) for x in permuted_ids.reshape(-1).tolist()]
 
     z_views: List[torch.Tensor] = []
     cond_tok_v1 = None
     cond_mask_v1 = None
 
     for view in (1, 2):
-        # Build flat lists of encodings for all (b,c)
-        z_list: List[torch.Tensor] = []
-        cond_toks_bc: List[torch.Tensor] = []
-        cond_masks_bc: List[Optional[torch.Tensor]] = []
-
-        for b in range(B):
-            anchor = int(anchors[b])
-            row_ids = [int(x) for x in permuted_ids[b].tolist()]
-
-            if mode == CandidateMode.COPY_ANCHOR:
-                # Conditioned: encode anchor once, repeat.
-                h_cond = _encode_ids(
-                    adapter,
-                    backend,
-                    cond_mod,
-                    [anchor],
-                    unaugmented=True,
-                    experiment_seed=experiment_seed,
-                    epoch=epoch,
-                    view=view,
-                    detach=True,
+        if mode == CandidateMode.COPY_ANCHOR:
+            # Encode each anchor once (unaugmented), then expand to C.
+            h_cond_anchors = _encode_ids_grouped(
+                adapter,
+                backend,
+                cond_mod,
+                list(anchors),
+                unaugmented=True,
+                experiment_seed=experiment_seed,
+                epoch=epoch,
+                view=view,
+                detach=True,
+            )
+            # Expand: (B, L, D) -> (B, C, L, D) -> (B*C, L, D)
+            tok = h_cond_anchors.tokens.unsqueeze(1).expand(-1, C, *h_cond_anchors.tokens.shape[1:])
+            flat_cond_tok = tok.reshape(B * C, *h_cond_anchors.tokens.shape[1:]).contiguous()
+            flat_cond_mask = None
+            if h_cond_anchors.key_padding_mask is not None:
+                m = h_cond_anchors.key_padding_mask.unsqueeze(1).expand(
+                    -1, C, *h_cond_anchors.key_padding_mask.shape[1:]
                 )
-                # Expand to C
-                h_cond_tokens = h_cond.tokens.expand(C, *h_cond.tokens.shape[1:]).contiguous()
-                h_cond_mask = None
-                if h_cond.key_padding_mask is not None:
-                    h_cond_mask = h_cond.key_padding_mask.expand(
-                        C, *h_cond.key_padding_mask.shape[1:]
-                    ).contiguous()
+                flat_cond_mask = m.reshape(
+                    B * C, *h_cond_anchors.key_padding_mask.shape[1:]
+                ).contiguous()
 
-                # Non-conditioned: encode each candidate with view-specific aug
-                h_other = _encode_ids(
-                    adapter,
-                    backend,
-                    other_mod,
-                    row_ids,
-                    unaugmented=False,
-                    experiment_seed=experiment_seed,
-                    epoch=epoch,
-                    view=view,
-                    detach=True,
-                )
-                # Fuse each candidate with grad through fusion
-                for c in range(C):
-                    e_cond = EncodedModality(
-                        tokens=h_cond_tokens[c : c + 1],
-                        key_padding_mask=(
-                            None if h_cond_mask is None else h_cond_mask[c : c + 1]
-                        ),
-                    )
-                    e_other = EncodedModality(
-                        tokens=h_other.tokens[c : c + 1],
-                        key_padding_mask=(
-                            None
-                            if h_other.key_padding_mask is None
-                            else h_other.key_padding_mask[c : c + 1]
-                        ),
-                    )
-                    if cond_mod == 0:
-                        z = backend.fuse_encoded(e_cond, e_other)
-                    else:
-                        z = backend.fuse_encoded(e_other, e_cond)
-                    z_list.append(z.squeeze(0))
-                    if view == 1:
-                        cond_toks_bc.append(e_cond.tokens.squeeze(0))
-                        cond_masks_bc.append(
-                            None if e_cond.key_padding_mask is None else e_cond.key_padding_mask.squeeze(0)
-                        )
-
-            elif mode == CandidateMode.REAL_PAIR:
-                h_cond = _encode_ids(
-                    adapter,
-                    backend,
-                    cond_mod,
-                    row_ids,
-                    unaugmented=True,
-                    experiment_seed=experiment_seed,
-                    epoch=epoch,
-                    view=view,
-                    detach=True,
-                )
-                h_other = _encode_ids(
-                    adapter,
-                    backend,
-                    other_mod,
-                    row_ids,
-                    unaugmented=False,
-                    experiment_seed=experiment_seed,
-                    epoch=epoch,
-                    view=view,
-                    detach=True,
-                )
-                for c in range(C):
-                    e_cond = EncodedModality(
-                        tokens=h_cond.tokens[c : c + 1],
-                        key_padding_mask=(
-                            None
-                            if h_cond.key_padding_mask is None
-                            else h_cond.key_padding_mask[c : c + 1]
-                        ),
-                    )
-                    e_other = EncodedModality(
-                        tokens=h_other.tokens[c : c + 1],
-                        key_padding_mask=(
-                            None
-                            if h_other.key_padding_mask is None
-                            else h_other.key_padding_mask[c : c + 1]
-                        ),
-                    )
-                    if cond_mod == 0:
-                        z = backend.fuse_encoded(e_cond, e_other)
-                    else:
-                        z = backend.fuse_encoded(e_other, e_cond)
-                    z_list.append(z.squeeze(0))
+            h_other = _encode_ids_grouped(
+                adapter,
+                backend,
+                other_mod,
+                flat_ids,
+                unaugmented=False,
+                experiment_seed=experiment_seed,
+                epoch=epoch,
+                view=view,
+                detach=True,
+            )
+            e_cond = EncodedModality(tokens=flat_cond_tok, key_padding_mask=flat_cond_mask)
+            e_other = h_other
+            if cond_mod == 0:
+                z_flat = _fuse_flat_chunked(backend, e_cond, e_other, chunk_size=chunk_size)
             else:
-                raise UnsupportedCandidateModeError(f"Unsupported mode: {mode}")
+                z_flat = _fuse_flat_chunked(backend, e_other, e_cond, chunk_size=chunk_size)
 
-        z_mat = torch.stack(z_list, dim=0).view(B, C, -1)
-        z_views.append(z_mat)
+            if view == 1:
+                cond_tok_v1 = flat_cond_tok.view(B, C, *h_cond_anchors.tokens.shape[1:])
+                if flat_cond_mask is not None:
+                    cond_mask_v1 = flat_cond_mask.view(
+                        B, C, *h_cond_anchors.key_padding_mask.shape[1:]  # type: ignore[union-attr]
+                    )
+                assert_copy_anchor_identity(cond_tok_v1, cond_mask_v1)
 
-        if view == 1 and mode == CandidateMode.COPY_ANCHOR and cond_toks_bc:
-            # (B*C, ...) -> (B, C, ...)
-            tok = torch.stack(cond_toks_bc, dim=0).view(B, C, *cond_toks_bc[0].shape)
-            cond_tok_v1 = tok
-            if cond_masks_bc[0] is not None:
-                cond_mask_v1 = torch.stack(
-                    [m for m in cond_masks_bc if m is not None], dim=0
-                ).view(B, C, *cond_masks_bc[0].shape)
-            assert_copy_anchor_identity(cond_tok_v1, cond_mask_v1)
+        elif mode == CandidateMode.REAL_PAIR:
+            h_cond = _encode_ids_grouped(
+                adapter,
+                backend,
+                cond_mod,
+                flat_ids,
+                unaugmented=True,
+                experiment_seed=experiment_seed,
+                epoch=epoch,
+                view=view,
+                detach=True,
+            )
+            h_other = _encode_ids_grouped(
+                adapter,
+                backend,
+                other_mod,
+                flat_ids,
+                unaugmented=False,
+                experiment_seed=experiment_seed,
+                epoch=epoch,
+                view=view,
+                detach=True,
+            )
+            if cond_mod == 0:
+                z_flat = _fuse_flat_chunked(backend, h_cond, h_other, chunk_size=chunk_size)
+            else:
+                z_flat = _fuse_flat_chunked(backend, h_other, h_cond, chunk_size=chunk_size)
+        else:
+            raise UnsupportedCandidateModeError(f"Unsupported mode: {mode}")
+
+        z_views.append(z_flat.view(B, C, -1))
 
     return CandidateBatch(
         z_view1=z_views[0],

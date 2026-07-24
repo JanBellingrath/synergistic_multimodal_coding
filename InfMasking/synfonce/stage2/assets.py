@@ -99,10 +99,21 @@ def _tables_to_dict(t: NeighborhoodTables) -> Dict[str, Any]:
         "eligible_sizes": t.eligible_sizes.detach().cpu().long(),
         "valid_anchor_mask": t.valid_anchor_mask.detach().cpu().bool(),
         "ess_status": list(t.ess_status),
+        "requested_ess_target": t.requested_ess_target.detach().cpu().float(),
+        "effective_ess_target": t.effective_ess_target.detach().cpu().float(),
+        "ess_lower_bound": t.ess_lower_bound.detach().cpu().float(),
+        "ess_upper_bound": t.ess_upper_bound.detach().cpu().float(),
     }
 
 
 def _dict_to_tables(d: Mapping[str, Any]) -> NeighborhoodTables:
+    n = int(d["neighbor_idx"].shape[0])
+
+    def _or_nan(key: str) -> torch.Tensor:
+        if key in d:
+            return d[key].float()
+        return torch.full((n,), float("nan"), dtype=torch.float32)
+
     return NeighborhoodTables(
         neighbor_idx=d["neighbor_idx"].long(),
         neighbor_dist=d["neighbor_dist"].float(),
@@ -113,6 +124,10 @@ def _dict_to_tables(d: Mapping[str, Any]) -> NeighborhoodTables:
         eligible_sizes=d["eligible_sizes"].long(),
         valid_anchor_mask=d["valid_anchor_mask"].bool(),
         ess_status=list(d["ess_status"]),
+        requested_ess_target=_or_nan("requested_ess_target"),
+        effective_ess_target=_or_nan("effective_ess_target"),
+        ess_lower_bound=_or_nan("ess_lower_bound"),
+        ess_upper_bound=_or_nan("ess_upper_bound"),
     )
 
 

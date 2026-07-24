@@ -1,102 +1,128 @@
-# Stage-two SynFoNCE (reusable core)
+# Stage-two SynFoNCE (core)
 
-This package implements the **stage-two** SynFoNCE engine beside the legacy
-one-stage path under `synfonce/`. It does **not** replace MultiBench
-`SynFoNCEModel` or Trifeatures SynFoNCE.
+Reusable stage-two engine for **Synergy-Focused Noise Contrastive Estimation**.
 
-## Pipeline
+This package implements the *algorithmic* stage-two path:
 
-1. **Stage one** (existing): train InfMasking / CoMM end-to-end.
-2. **Offline preprocess**: freeze stage-one unimodal towers, compute
-   \(C_d = \mathrm{norm}(P_d(H_d^0))\), build adaptive-kernel top-\(M\)
-   neighborhoods on the **training split only**, write a versioned asset.
-3. **Stage two**: load stage-one weights, freeze encoders / adapters /
-   projection head, train **only** the fusion module \(g_\theta\) with
+1. Offline neighbourhood geometry on frozen stage-one unimodal codes `C_d`.
+2. Freeze encoders / adapters / projection; train fusion only.
+3. Candidate construction with gradients through **all** candidates.
+4. Structured `(B, C, D)` SynFoNCE loss + optional base term + keep term.
+5. Diagnostics, assets, Lightning module, synthetic fixtures.
 
-\[
-\mathcal{L}_{\mathrm{stage2}}
-=
-\lambda_{\mathrm{base}}\mathcal{L}_{\mathrm{base}}
-+
-\lambda_{\mathrm{syn}}(e)\mathcal{L}_{\mathrm{SynFoNCE}}
-+
-\beta_{\mathrm{keep}}\mathcal{L}_{\mathrm{keep}}.
-\]
+Legacy one-stage SynFoNCE under `synfonce/` is **not** modified.
 
-Default SynFoNCE contrast space is the **pre-projection** fused representation
-\(Z\) (what the linear probe consumes). Projected space is an explicit ablation
-only (`contrast_space=projected_ablation`).
+## Conceptual objective
 
-## Candidate modes
+Stage two does **not** claim to optimize the mutual information
+`I(Z'; Z'' | C_d)` directly.
 
-- `copy_anchor` (main): every candidate in an anchor row receives the same
-  conditioned representation \(H_{d,i}^0\); only the other modality varies /
-  is augmented.
-- `real_pair` (control): natural neighboring pairs; permits conditioner
-  identity leakage (diagnosed explicitly).
-- `prototype`: interface only; raises unless the adapter/backend declares
-  shape-compatible tokenwise averaging.
+Instead, for each direction `d`, the neighbourhood geometry defines a
+**conditioning descriptor** `κ_d` (adaptive-kernel top-`M` neighbours with
+ESS bandwidth control on `C_d`). The training loss is a
+**conditional-InfoNCE-style surrogate** that pulls together multimodal
+embeddings of neighbourhood mates while pushing apart non-mates, using
+`κ_d` to choose positives / negatives.
 
-## Gradients
+A residual dependence `I(H_d; X_{\bar d} | κ_d)` may remain; the surrogate
+does not eliminate it. Treat `κ_d` as the operational conditioning object,
+not as an exact conditional-MI estimator.
 
-Frozen towers may run under `no_grad`. Fusion runs **with** gradients for
-**all** candidates (positives and negatives). Do not reuse the legacy
-`no_grad` neighbor encoding path.
+## Defaults
 
-## Batch invariance
+| Symbol | Default | Role |
+|--------|---------|------|
+| `M` | 64 | Top-M neighbourhood size |
+| `K` | 9 | Positives per anchor (`K ≤ M`) |
+| ESS target | 32 | Adaptive-kernel bandwidth target (clipped to `[r_i, m_i]`) |
+| Contrast space | pre-projection `Z` | SynFoNCE logits |
 
-Because affective `Transformer.pad_value` is unused in `forward`, encodings
-can depend on batch padding. Adapters must declare
-`batch_invariance_policy` (`fixed_global_pad_length` or
-`exact_length_homogeneous_batches`, or `fixed_shape_no_padding` for vector
-fixtures). The policy is fingerprinted in the asset. Acceptance test:
-same unaugmented sample alone vs in two valid batches → same \(H_d\), \(C_d\),
-\(Z^0\).
+Anchors are valid only when they have **at least `K` eligible neighbours**.
 
-## Checkpoints
+## Eligibility vs batch compatibility
 
-- `stage1_init_checkpoint`: initialize a **new** stage-two run (strict load,
-  freeze, **fresh** optimizer, epoch 0). Never pass as Lightning
-  `trainer.fit(..., ckpt_path=...)`.
-- `resume_stage2_checkpoint`: resume an interrupted stage-two run.
+These are intentionally distinct:
 
-Outputs must use a separate directory and must not overwrite stage-one
-checkpoints or preprocess assets. Stage-two checkpoints store the **full**
-model state for `extract_features` / linear probing.
+- **Retrieval eligibility** (`retrieval_eligibility_key`): samples that may
+  appear as neighbours of each other in geometry / sampling.
+- **Batch compatibility** (`batch_compatibility_key`): samples that may be
+  collated into the same forward pass under the declared
+  `BatchInvariancePolicy`.
 
-## Information-theoretic language (caveats)
+Exact-length policies group by compatibility key for encoding and scatter
+results back to original dataset order so `C_d`, `Z_0`, and neighbourhood
+indices stay aligned.
 
-Equal weighting of the two conditioning directions is **PID-principled** in
-the heuristic sense that synergy \(S\) receives twice the coefficient of either
-unique component. The implemented unsupervised loss optimizes a two-view
-conditional contrastive objective \(I(Z';Z''\mid C_d)\), **not**
-\(I(T;X_{\bar d}\mid X_d)\). Kernel \(k\)-NN sampling only approximates
-\(p(X_{\bar d}\mid C_d=C_{d,i})\).
+## Checkpoint concepts
 
-Allowed descriptors: conditional; PID-principled; non-redundancy-biased;
-biased toward unique + synergistic information.
+- `stage1_init_checkpoint` — initialize a *new* stage-two run
+  (strict load, freeze, fresh optimizer). Never pass this as Lightning
+  `ckpt_path`.
+- `resume_stage2_checkpoint` — resume an interrupted stage-two run.
+- Assets store `checkpoint_sha256` and `backend_state_sha256`; the module
+  requires `expected_checkpoint_sha256` and verifies both.
 
-**Do not claim** exact PID isolation or an exact conditional-MI lower bound
-under finite approximate \(k\)-NN sampling.
+## Keep term
 
-## API for future benchmark adapters
+If `β_keep > 0`, cached stage-one `Z_0` (or an equivalent frozen teacher) is
+**required**. Computing a “teacher” under `no_grad` with the current fusion
+parameters is forbidden — it makes `L_keep` identically zero.
 
-Implement `PairedDatasetAdapter` (stable IDs, unaugmented load, per-modality
-augment/collate, optional eligibility / batch-compatibility keys, fingerprint,
-batch-invariance policy) and wrap the stage-one model with
-`FrozenFusionBackend` / `InfMaskingFusionBackend`.
+## Layout
 
-Do not hard-code UR-FUNNY / MOSI / MUSTARD / Vision&Touch policies in this
-package — those belong in a later adapter phase.
+| Path | Role |
+|------|------|
+| `contracts.py` | Protocols, configs, errors |
+| `geometry.py` | Blockwise k-NN + ESS bandwidth |
+| `sampling.py` | Anchor / candidate sampling |
+| `assets.py` | Save / load stage-two assets |
+| `candidates.py` | `copy_anchor` / `real_pair` (+ prototype stub) |
+| `loss.py` | Structured SynFoNCE loss (`−∞` masking) |
+| `objective.py` | Base + SynFoNCE + keep |
+| `preprocess.py` | Offline asset build |
+| `diagnostics.py` | Geometry / training diagnostics |
+| `module.py` | Lightning module |
+| `backends.py` | InfFusion backend |
+| `synthetic.py` | Fixtures |
+| `tests/` | Unit / integration tests |
 
 ## Entry points
 
-- Preprocess + synthetic train smoke: `python main_synfonce_stage2.py`
-- Configs: `configs/train_synfonce_stage2.yaml`, `configs/model/synfonce_stage2.yaml`
-- Tests: `python -m synfonce.stage2.tests.test_loss` (etc.) from `InfMasking/`
+```bash
+# Synthetic smoke (preprocess + short train)
+python main_synfonce_stage2.py mode=preprocess
+python main_synfonce_stage2.py mode=train trainer.max_epochs=2
+```
 
-## Legacy path
+Config: `configs/train_synfonce_stage2.yaml`, `configs/model/synfonce_stage2.yaml`.
 
-Unchanged: `synfonce/loss.py`, `preprocess.py`, `dataset.py`, `pl_modules.py`,
-`pl_modules/synfonce_module.py`, `dataset/multibench.py`,
-`configs/model/synfonce.yaml`, and all of `trifeatures_fast/`.
+## UR-FUNNY (humor) benchmark
+
+Additive adapter and config (does not change stage-one MultiBench):
+
+| Piece | Path |
+|-------|------|
+| Adapter | `adapters/multibench_affect.py` (`URFunnyPairedAdapter`) |
+| Stage-one reconstruct | `humor_stage1.py` |
+| Checkpoint discovery | `checkpoint_discovery.py` |
+| Config | `configs/benchmark/synfonce_stage2_urfunny.yaml` |
+| Slurm scripts | `run_scripts/synfonce_stage2_urfunny_*.sh` |
+
+```bash
+# Discover best-val InfMasking checkpoints
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=discover_ckpts
+
+# Preprocess / train / test (vision–text, text-conditioned pilot)
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=preprocess seed=42
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=train seed=42
+python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_urfunny mode=test seed=42
+```
+
+Direction 2 = condition on text (preferred pilot); direction 1 = vision;
+`[1,2]` = symmetric canonical result.
+
+## Non-goals
+
+- No changes to legacy SynFoNCE, MultiBench stage-one, or `trifeatures_fast/`.
+- No audio in the first stage-two UR-FUNNY experiment (use vision–text only).
+- Prototype candidate mode remains interface-only unless shapes match.

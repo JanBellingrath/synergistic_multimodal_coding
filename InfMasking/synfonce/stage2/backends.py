@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Sequence
+from typing import Any, Dict, List, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -28,6 +28,7 @@ class InfMaskingFusionBackend(nn.Module):
         *,
         modality_names: Sequence[str] = ("mod1", "mod2"),
         pooling: PoolingConfig = PoolingConfig.MASKED_MEAN,
+        require_concat_cls: bool = True,
     ) -> None:
         super().__init__()
         self.pl_module = pl_module
@@ -37,6 +38,31 @@ class InfMaskingFusionBackend(nn.Module):
             raise TypeError("pl_module must expose .encoder (InfFusion)")
         if not hasattr(pl_module, "head"):
             raise TypeError("pl_module must expose .head (projection)")
+        if require_concat_cls:
+            ft = self.encoder.fusion_transformer
+            fusion = getattr(ft, "fusion", None)
+            pool = getattr(ft, "pool", None)
+            if fusion is not None and fusion != "concat":
+                raise ValueError(
+                    f"InfMaskingFusionBackend requires fusion='concat', got {fusion!r}"
+                )
+            if pool is not None and pool != "cls":
+                raise ValueError(
+                    f"InfMaskingFusionBackend requires pool='cls', got {pool!r}"
+                )
+            # Intended stage-two config: zero attention dropout.
+            for block in getattr(ft, "resblocks", []):
+                attn = getattr(block, "attn", None)
+                if attn is None:
+                    continue
+                p = getattr(attn, "dropout", 0.0)
+                if hasattr(p, "p"):  # nn.Dropout
+                    p = p.p
+                if float(p) != 0.0:
+                    raise ValueError(
+                        "InfMaskingFusionBackend requires attention dropout=0 "
+                        f"(got {p})"
+                    )
 
     @property
     def encoder(self):
@@ -46,8 +72,21 @@ class InfMaskingFusionBackend(nn.Module):
     def head(self):
         return self.pl_module.head
 
-    def encode_modality(self, d: int, batch: Any) -> EncodedModality:
-        tokens, mask = self.encoder.encode_modality(d, batch)
+    def encode_modality(
+        self,
+        d: int,
+        batch: Any,
+        *,
+        key_padding_mask: Optional[torch.Tensor] = None,
+    ) -> EncodedModality:
+        tokens, mask = self.encoder.encode_modality(
+            d, batch, key_padding_mask=key_padding_mask
+        )
+        # Prefer encoder-supplied mask; otherwise keep caller/adapter mask.
+        if mask is None:
+            mask = key_padding_mask
+        if mask is not None and mask.device != tokens.device:
+            mask = mask.to(tokens.device)
         return EncodedModality(tokens=tokens, key_padding_mask=mask)
 
     def pool_conditioner(self, d: int, encoded: EncodedModality) -> torch.Tensor:
@@ -58,13 +97,16 @@ class InfMaskingFusionBackend(nn.Module):
         h1: EncodedModality,
         h2: EncodedModality,
     ) -> torch.Tensor:
-        masks = [h1.key_padding_mask, h2.key_padding_mask]
-        if any(m is None for m in masks):
-            # Match InfFusion defaults: all-False masks when missing.
-            masks = [
-                m if m is not None else torch.zeros_like(t[:, :, 0]).bool()
-                for m, t in zip(masks, [h1.tokens, h2.tokens])
-            ]
+        masks = []
+        for enc in (h1, h2):
+            if enc.key_padding_mask is None:
+                # Match InfFusion.forward default only when truly absent.
+                masks.append(torch.zeros_like(enc.tokens[:, :, 0]).bool())
+            else:
+                m = enc.key_padding_mask
+                if m.device != enc.tokens.device:
+                    m = m.to(enc.tokens.device)
+                masks.append(m)
         return self.encoder.fuse_encoded_unmasked(
             [h1.tokens, h2.tokens], key_padding_mask=masks
         )
@@ -75,7 +117,6 @@ class InfMaskingFusionBackend(nn.Module):
     def compute_base_loss(self, *args: Any, **kwargs: Any) -> Dict[str, torch.Tensor]:
         if not hasattr(self.pl_module, "loss"):
             raise RuntimeError("Underlying module has no .loss for base objective")
-        # Expect caller to pass the same outputs dict as InfMasking.forward
         outputs = kwargs.get("outputs")
         if outputs is None:
             if len(args) == 1 and isinstance(args[0], dict):
@@ -87,22 +128,11 @@ class InfMaskingFusionBackend(nn.Module):
     def load_stage1_checkpoint(self, path: str, *, strict: bool = True) -> Dict[str, Any]:
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
-        # Lightning modules store encoder.* and head.* at top level.
-        missing, unexpected = self.pl_module.load_state_dict(state, strict=False)
-        report = {
+        missing, unexpected = self.pl_module.load_state_dict(state, strict=strict)
+        return {
             "missing_keys": list(missing),
             "unexpected_keys": list(unexpected),
         }
-        if strict:
-            # Filter known benign keys if any; otherwise require empty.
-            unexplained_missing = list(missing)
-            unexplained_unexpected = list(unexpected)
-            if unexplained_missing or unexplained_unexpected:
-                raise RuntimeError(
-                    "Strict stage-one load failed: "
-                    f"missing={unexplained_missing}, unexpected={unexplained_unexpected}"
-                )
-        return report
 
     def fusion_parameters(self) -> List[nn.Parameter]:
         return list(self.encoder.fusion_transformer.parameters())
