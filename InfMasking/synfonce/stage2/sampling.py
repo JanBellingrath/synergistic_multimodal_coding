@@ -6,7 +6,7 @@ distribution (or uniform controls). Same IDs are used for both views.
 
 from __future__ import annotations
 
-from typing import List, Optional, Sequence, Union
+from typing import Optional, Sequence, Union
 
 import torch
 
@@ -40,7 +40,12 @@ def sample_negatives_for_anchor(
     conditioning_direction: int,
     eligible_indices: Optional[Sequence[int]] = None,
 ) -> torch.Tensor:
-    """Return ``(K,)`` long tensor of negative dataset indices (no self)."""
+    """Return ``(K,)`` long tensor of negative dataset indices (no self).
+
+    For ``uniform_eligible``, ``eligible_indices`` is **required** (the module
+    must pass the adapter eligibility group). Silently sampling from the
+    entire dataset is forbidden.
+    """
     seed = candidate_sampling_seed(
         experiment_seed=experiment_seed,
         epoch=epoch,
@@ -51,11 +56,11 @@ def sample_negatives_for_anchor(
 
     if backend == SamplerBackend.UNIFORM_ELIGIBLE:
         if eligible_indices is None:
-            # Entire set except anchor — caller should pass for large N.
-            n = tables.neighbor_idx.shape[0]
-            eligible = [j for j in range(n) if j != anchor]
-        else:
-            eligible = [int(j) for j in eligible_indices if int(j) != anchor]
+            raise ValueError(
+                "uniform_eligible requires eligible_indices from the adapter "
+                "eligibility group; refusing to sample from the entire dataset"
+            )
+        eligible = [int(j) for j in eligible_indices if int(j) != anchor]
         if len(eligible) < K:
             raise ValueError(
                 f"Not enough eligible samples for K={K}: got {len(eligible)} "
@@ -122,7 +127,6 @@ def sample_candidate_ids(
             conditioning_direction=conditioning_direction,
             eligible_indices=elig,
         )
-        # Ensure no self and uniqueness
         if (negs == int(anchor)).any():
             raise RuntimeError(f"Sampler returned self for anchor {anchor}")
         if negs.unique().numel() != negs.numel():

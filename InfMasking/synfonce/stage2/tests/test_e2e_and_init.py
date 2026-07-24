@@ -15,8 +15,9 @@ from synfonce.stage2.module import (
     collate_anchor_indices,
 )
 from synfonce.stage2.objective import preservation_loss
-from synfonce.stage2.preprocess import assert_batch_invariance, build_stage2_assets
+from synfonce.stage2.preprocess import assert_batch_invariance, build_stage2_assets, state_dict_sha256
 from synfonce.stage2.synthetic import SyntheticFusionBackend, SyntheticPairedAdapter
+from synfonce.stage2.tests._helpers import build_ready_assets
 
 
 def test_batch_invariance():
@@ -53,8 +54,8 @@ def test_init_keep_near_zero_and_feature_match():
             z_teacher = backend.fuse_encoded(h1, h2)
 
         backend2 = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-        report = backend2.load_stage1_checkpoint(str(ckpt), strict=False)
-        assert report["unexpected_keys"] == [] or True  # synthetic ok
+        report = backend2.load_stage1_checkpoint(str(ckpt), strict=True)
+        assert report["missing_keys"] == []
         backend2.freeze_for_stage2()
         with torch.no_grad():
             h1b = backend2.encode_modality(0, b1)
@@ -68,18 +69,12 @@ def test_init_keep_near_zero_and_feature_match():
 def test_e2e_smoke_preprocess_train_ckpt_features():
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
-        adapter = SyntheticPairedAdapter(n=16, dim1=6, dim2=6, seed=0)
-        backend = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-        ckpt = td / "s1.pt"
-        backend.save_checkpoint(ckpt)
-        assets = td / "assets.pt"
-        geom = Stage2GeometryConfig(M=5, K=2, ess_target=3.0, seed=0)
-        build_stage2_assets(
-            adapter, backend, assets, stage1_checkpoint_path=ckpt, geometry=geom
+        adapter, backend, assets, sha, geom = build_ready_assets(
+            td, n=16, M=5, K=2, ess_target=3.0
         )
 
         backend2 = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-        backend2.load_stage1_checkpoint(str(ckpt), strict=False)
+        backend2.load_stage1_checkpoint(str(td / "s1.pt"), strict=True)
         backend2.freeze_for_stage2()
         module = Stage2SynFoNCEModule(
             backend2,
@@ -93,9 +88,10 @@ def test_e2e_smoke_preprocess_train_ckpt_features():
             ),
             geometry_K=2,
             experiment_seed=0,
+            expected_checkpoint_sha256=sha,
         )
         loader = DataLoader(
-            AnchorIndexDataset(len(adapter)),
+            AnchorIndexDataset(valid_indices=module.valid_anchor_indices),
             batch_size=4,
             collate_fn=collate_anchor_indices,
         )
@@ -103,17 +99,14 @@ def test_e2e_smoke_preprocess_train_ckpt_features():
         loss = module.training_step(batch, 0)
         assert torch.isfinite(loss)
         loss.backward()
-        # One optimizer step
         opt = module.configure_optimizers()
         opt.step()
 
-        # Checkpoint save/reload
         out_ckpt = td / "stage2.pt"
         torch.save({"state_dict": backend2.state_dict(), "epoch": 0}, out_ckpt)
         backend3 = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
         backend3.load_stage1_checkpoint(str(out_ckpt), strict=False)
 
-        # Feature extraction
         class _FeatDS(torch.utils.data.Dataset):
             def __len__(self):
                 return 4
@@ -137,29 +130,22 @@ def test_e2e_smoke_preprocess_train_ckpt_features():
 def test_fresh_optimizer_on_stage1_init():
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
-        adapter = SyntheticPairedAdapter(n=10, dim1=6, dim2=6, seed=0)
-        backend = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-        ckpt = td / "s1.pt"
-        backend.save_checkpoint(ckpt)
-        assets = td / "a.pt"
-        build_stage2_assets(
-            adapter,
-            backend,
-            assets,
-            stage1_checkpoint_path=ckpt,
-            geometry=Stage2GeometryConfig(M=4, K=2, ess_target=2.0),
+        adapter, _backend, assets, sha, _geom = build_ready_assets(
+            td, n=10, M=4, K=2, ess_target=2.0
         )
         b2 = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-        b2.load_stage1_checkpoint(str(ckpt), strict=False)
+        b2.load_stage1_checkpoint(str(td / "s1.pt"), strict=True)
         b2.freeze_for_stage2()
         module = Stage2SynFoNCEModule(
-            b2, adapter, str(assets),
+            b2,
+            adapter,
+            str(assets),
             objective_cfg=Stage2ObjectiveConfig(lambda_syn=1.0, beta_keep=0.0),
             geometry_K=2,
+            expected_checkpoint_sha256=sha,
         )
         assert int(module.current_epoch) == 0
         opt = module.configure_optimizers()
-        # Fresh optimizer: all state empty
         assert opt.state == {}
 
 

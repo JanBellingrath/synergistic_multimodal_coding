@@ -7,34 +7,27 @@ from pathlib import Path
 
 import torch
 
+from synfonce.stage2.assets import load_stage2_assets
 from synfonce.stage2.candidates import fuse_candidates_for_direction
-from synfonce.stage2.contracts import CandidateMode, Stage2GeometryConfig, Stage2ObjectiveConfig
+from synfonce.stage2.contracts import CandidateMode, Stage2ObjectiveConfig
 from synfonce.stage2.loss import StructuredSynFoNCELoss
 from synfonce.stage2.module import Stage2SynFoNCEModule
-from synfonce.stage2.preprocess import build_stage2_assets
 from synfonce.stage2.sampling import sample_candidate_ids
-from synfonce.stage2.synthetic import SyntheticFusionBackend, SyntheticPairedAdapter
+from synfonce.stage2.synthetic import SyntheticFusionBackend
+from synfonce.stage2.tests._helpers import build_ready_assets
 
 
 def _ready(tmp: Path):
-    adapter = SyntheticPairedAdapter(n=12, dim1=6, dim2=6, seed=0)
-    backend = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-    ckpt = tmp / "s1.pt"
-    backend.save_checkpoint(ckpt)
-    assets = tmp / "a.pt"
-    geom = Stage2GeometryConfig(M=4, K=2, ess_target=2.5, seed=0)
-    build_stage2_assets(
-        adapter, backend, assets, stage1_checkpoint_path=ckpt, geometry=geom
-    )
+    adapter, backend, assets, sha, geom = build_ready_assets(tmp)
     backend2 = SyntheticFusionBackend(dim1=6, dim2=6, embed_dim=12)
-    backend2.load_stage1_checkpoint(str(ckpt), strict=False)
+    backend2.load_stage1_checkpoint(str(tmp / "s1.pt"), strict=True)
     report = backend2.freeze_for_stage2()
-    return adapter, backend2, assets, report, geom
+    return adapter, backend2, assets, report, geom, sha
 
 
 def test_freeze_eval_and_optimizer_set():
     with tempfile.TemporaryDirectory() as td:
-        adapter, backend, assets, report, geom = _ready(Path(td))
+        adapter, backend, assets, report, geom, sha = _ready(Path(td))
         for name, p in backend.named_parameters():
             if name.startswith("fusion"):
                 assert p.requires_grad
@@ -47,7 +40,6 @@ def test_freeze_eval_and_optimizer_set():
         assert backend.head.training is False
         assert backend.fusion.training is True
 
-        # BN stats do not move under frozen head
         bn = backend.head[1]
         assert isinstance(bn, torch.nn.BatchNorm1d)
         running = bn.running_mean.clone()
@@ -57,9 +49,13 @@ def test_freeze_eval_and_optimizer_set():
         assert torch.equal(running, bn.running_mean)
 
         module = Stage2SynFoNCEModule(
-            backend, adapter, str(assets),
+            backend,
+            adapter,
+            str(assets),
             objective_cfg=Stage2ObjectiveConfig(lambda_base=0, lambda_syn=1, beta_keep=0),
-            geometry_K=geom.K, experiment_seed=0,
+            geometry_K=geom.K,
+            experiment_seed=0,
+            expected_checkpoint_sha256=sha,
         )
         opt = module.configure_optimizers()
         opt_ids = {id(p) for g in opt.param_groups for p in g["params"]}
@@ -69,19 +65,28 @@ def test_freeze_eval_and_optimizer_set():
 
 def test_fusion_grads_and_negatives_contribute():
     with tempfile.TemporaryDirectory() as td:
-        adapter, backend, assets, report, geom = _ready(Path(td))
-        from synfonce.stage2.assets import load_stage2_assets
-
+        adapter, backend, assets, report, geom, sha = _ready(Path(td))
         loaded = load_stage2_assets(assets, required_K=2)
         anchors = [0, 1]
         raw = sample_candidate_ids(
-            loaded["tables_mod1"], anchors, K=2,
-            experiment_seed=0, epoch=0, sample_ids=anchors, conditioning_direction=1,
+            loaded["tables_mod1"],
+            anchors,
+            K=2,
+            experiment_seed=0,
+            epoch=0,
+            sample_ids=anchors,
+            conditioning_direction=1,
         )
         batch = fuse_candidates_for_direction(
-            adapter, backend, anchors=anchors, candidate_ids_raw=raw,
-            conditioning_direction=1, mode=CandidateMode.COPY_ANCHOR,
-            experiment_seed=0, epoch=0, sample_ids=anchors,
+            adapter,
+            backend,
+            anchors=anchors,
+            candidate_ids_raw=raw,
+            conditioning_direction=1,
+            mode=CandidateMode.COPY_ANCHOR,
+            experiment_seed=0,
+            epoch=0,
+            sample_ids=anchors,
         )
         loss_mod = StructuredSynFoNCELoss(enabled_directions=(1,))
         out = loss_mod({
@@ -104,17 +109,17 @@ def test_fusion_grads_and_negatives_contribute():
         for p in backend.head.parameters():
             assert p.grad is None
 
-        # Negatives contribute: zeroing negative candidate grads path by
-        # comparing loss with only-positive vs full set.
-        # Construct two losses: full C vs C with negatives detached before fusion
-        # is hard post-hoc; instead compare gradient when negatives are removed
-        # from the denominator via mask vs full.
         backend.zero_grad(set_to_none=True)
-        # Re-forward
         batch2 = fuse_candidates_for_direction(
-            adapter, backend, anchors=anchors, candidate_ids_raw=raw,
-            conditioning_direction=1, mode=CandidateMode.COPY_ANCHOR,
-            experiment_seed=0, epoch=0, sample_ids=anchors,
+            adapter,
+            backend,
+            anchors=anchors,
+            candidate_ids_raw=raw,
+            conditioning_direction=1,
+            mode=CandidateMode.COPY_ANCHOR,
+            experiment_seed=0,
+            epoch=0,
+            sample_ids=anchors,
         )
         B, C, D = batch2.z_view1.shape
         mask_full = torch.ones(B, C, dtype=torch.bool)
@@ -143,7 +148,6 @@ def test_fusion_grads_and_negatives_contribute():
         out_pos["loss"].backward()
         grads_pos = [p.grad.detach().clone() for p in backend.fusion.parameters()]
 
-        # If negatives contribute, gradients differ.
         differ = any(not torch.allclose(a, b, atol=1e-8) for a, b in zip(grads_full, grads_pos))
         assert differ, "Negative candidates did not change fusion gradients"
 

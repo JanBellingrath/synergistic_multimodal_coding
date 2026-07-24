@@ -79,7 +79,8 @@ class SyntheticPairedAdapter:
     def collate_modality(self, modality: int, items: Sequence[Any]) -> Any:
         return torch.stack(list(items), dim=0)
 
-    def valid_token_mask(self, modality: int, batch: Any) -> Optional[torch.Tensor]:
+    def key_padding_mask(self, modality: int, batch: Any) -> Optional[torch.Tensor]:
+        """True = pad / ignore. Synthetic vectors have no padding."""
         return None
 
     def eligibility_key(self, index: int) -> Optional[Any]:
@@ -163,11 +164,19 @@ class SyntheticFusionBackend(nn.Module):
         self.embed_dim = embed_dim
         self._frozen_modules: List[nn.Module] = []
 
-    def encode_modality(self, d: int, batch: Any) -> EncodedModality:
+    def encode_modality(
+        self,
+        d: int,
+        batch: Any,
+        *,
+        key_padding_mask: Optional[torch.Tensor] = None,
+    ) -> EncodedModality:
         if not isinstance(batch, torch.Tensor):
             batch = torch.as_tensor(batch)
         tokens = self.encoders[d](batch)
-        return EncodedModality(tokens=tokens, key_padding_mask=None)
+        if key_padding_mask is not None and key_padding_mask.device != tokens.device:
+            key_padding_mask = key_padding_mask.to(tokens.device)
+        return EncodedModality(tokens=tokens, key_padding_mask=key_padding_mask)
 
     def pool_conditioner(self, d: int, encoded: EncodedModality) -> torch.Tensor:
         # Identity over sequence mean (length 1).
@@ -197,24 +206,11 @@ class SyntheticFusionBackend(nn.Module):
     def load_stage1_checkpoint(self, path: str, *, strict: bool = True) -> Dict[str, Any]:
         ckpt = torch.load(path, map_location="cpu", weights_only=False)
         state = ckpt["state_dict"] if isinstance(ckpt, dict) and "state_dict" in ckpt else ckpt
-        # Strip optional Lightning prefix.
         cleaned = {}
         for k, v in state.items():
             nk = k[6:] if k.startswith("model.") else k
             cleaned[nk] = v
-        missing, unexpected = self.load_state_dict(cleaned, strict=False)
-        unexplained_missing = [k for k in missing if not k.startswith("head.")]
-        if strict and (unexplained_missing or unexpected):
-            # Allow missing keys only if they are truly absent from ckpt in non-strict tests.
-            report = {
-                "missing_keys": list(missing),
-                "unexpected_keys": list(unexpected),
-            }
-            # Prefer strict match when possible.
-            missing2, unexpected2 = self.load_state_dict(cleaned, strict=False)
-            report["missing_keys"] = list(missing2)
-            report["unexpected_keys"] = list(unexpected2)
-            return report
+        missing, unexpected = self.load_state_dict(cleaned, strict=strict)
         return {"missing_keys": list(missing), "unexpected_keys": list(unexpected)}
 
     def fusion_parameters(self) -> List[nn.Parameter]:

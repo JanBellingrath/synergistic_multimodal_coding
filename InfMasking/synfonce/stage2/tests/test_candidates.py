@@ -9,7 +9,7 @@ import torch
 
 from synfonce.stage2.candidates import fuse_candidates_for_direction, permute_candidates
 from synfonce.stage2.contracts import CandidateMode, Stage2GeometryConfig
-from synfonce.stage2.preprocess import build_stage2_assets
+from synfonce.stage2.preprocess import build_stage2_assets, state_dict_sha256
 from synfonce.stage2.sampling import sample_candidate_ids
 from synfonce.stage2.synthetic import SyntheticFusionBackend, SyntheticPairedAdapter
 from synfonce.stage2.assets import load_stage2_assets
@@ -23,7 +23,14 @@ def _setup(tmp: Path):
     assets = tmp / "assets.pt"
     geom = Stage2GeometryConfig(M=5, K=2, ess_target=3.0, seed=0)
     build_stage2_assets(
-        adapter, backend, assets, stage1_checkpoint_path=ckpt, geometry=geom, device="cpu"
+        adapter,
+        backend,
+        assets,
+        stage1_checkpoint_path=ckpt,
+        geometry=geom,
+        device="cpu",
+        require_loaded_weights=True,
+        backend_state_sha256=state_dict_sha256(backend),
     )
     loaded = load_stage2_assets(assets, required_K=2)
     return adapter, backend, loaded

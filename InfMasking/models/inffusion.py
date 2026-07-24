@@ -372,12 +372,21 @@ class InfFusion(nn.Module):
         assert 0 <= mod < self.num_modalities, "Wrong input modality"
         return self.encoders[mod](x)
 
-    def encode_modality(self, mod: int, x: torch.Tensor):
+    def encode_modality(
+        self,
+        mod: int,
+        x: torch.Tensor,
+        key_padding_mask: Optional[torch.Tensor] = None,
+    ):
         """Encode one modality through encoder + input adapter.
 
         Returns ``(tokens, key_padding_mask)`` where ``key_padding_mask`` uses
-        PyTorch convention (``True`` = ignore / pad). Mask is all-False when
-        the encoder does not supply one — matching ``forward`` defaults.
+        PyTorch convention (``True`` = ignore / pad).
+
+        If the encoder does not supply a mask and the caller does not pass one,
+        returns ``None`` for the mask rather than inventing an all-false mask.
+        Callers (stage-two adapters) can then install the real adapter mask.
+        ``forward`` still defaults missing masks to all-False for legacy behavior.
         """
         assert 0 <= mod < self.num_modalities, "Wrong input modality"
         embedding = self.encoders[mod](x)
@@ -388,7 +397,9 @@ class InfFusion(nn.Module):
         adapter = self.input_adapters[mod]
         tokens = adapter(embedding) if adapter is not None else embedding
         if attn_mask_ is None:
-            attn_mask_ = torch.zeros_like(tokens[:, :, 0]).bool()
+            attn_mask_ = key_padding_mask
+        if attn_mask_ is not None and attn_mask_.device != tokens.device:
+            attn_mask_ = attn_mask_.to(tokens.device)
         return tokens, attn_mask_
 
     def fuse_encoded_unmasked(

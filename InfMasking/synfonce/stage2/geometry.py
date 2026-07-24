@@ -8,6 +8,11 @@ Normative equations (plan §3.3–3.4):
     w_{ij}(τ_i) = exp(-(δ_{ij} - min_ℓ δ_{iℓ}) / τ_i)
     q_i(j) = w_{ij} / sum_ℓ w_{iℓ}
     ESS_i = 1 / sum_j q_i(j)^2 ≈ ESS_target
+
+ESS attainable range for anchor i with m_i neighbors:
+    r_i = |{j : δ_{ij} = min_ℓ δ_{iℓ}}|   (tied-minimum lower bound)
+    ESS ∈ [r_i, m_i]
+The requested target is clipped to [r_i, m_i] and both values are recorded.
 """
 
 from __future__ import annotations
@@ -50,8 +55,8 @@ def pool_encoded(
             )
         return x[:, 0]
 
-    # masked_mean
-    mask = encoded.key_padding_mask  # True = pad / ignore
+    # masked_mean; key_padding_mask True = ignore / pad
+    mask = encoded.key_padding_mask
     if mask is None:
         return x.mean(dim=1)
     valid = (~mask.bool()).unsqueeze(-1).to(dtype=x.dtype)  # (B, L, 1)
@@ -68,6 +73,14 @@ def pool_and_normalize(
 
 def cosine_distance_from_sim(sim: torch.Tensor) -> torch.Tensor:
     return 1.0 - sim
+
+
+def tied_minimum_count(delta: torch.Tensor, atol: float = 1e-12) -> int:
+    """r_i = number of neighbors tied at the minimum distance."""
+    if delta.numel() == 0:
+        return 0
+    dmin = float(delta.min())
+    return int((delta <= dmin + atol).sum().item())
 
 
 def _ess_from_tau(delta: torch.Tensor, tau: float) -> Tuple[float, torch.Tensor]:
@@ -94,37 +107,54 @@ def fit_bandwidth_ess(
     max_iters: int = 64,
     log_lo: float = -8.0,
     log_hi: float = 8.0,
-) -> Tuple[float, torch.Tensor, float, str]:
+) -> Tuple[float, torch.Tensor, float, str, float, float, float]:
     """Fit τ so ESS ≈ target via log-scale bisection.
 
-    Returns ``(tau, q, realized_ess, status)``.
-    Status is one of: ``ok``, ``tied_uniform``, ``unattainable_low``,
-    ``unattainable_high``, ``degenerate``.
-    """
-    if delta.numel() == 0:
-        return float("nan"), delta.new_zeros(0), float("nan"), "degenerate"
+    Returns
+    ``(tau, q, realized_ess, status, requested_target, effective_target, r_i)``.
 
-    # All distances equal → uniform is the only distribution.
+    Status is one of: ``ok``, ``tied_uniform``, ``unattainable_low``,
+    ``unattainable_high``, ``clipped``, ``degenerate``.
+    """
+    requested = float(ess_target)
+    if delta.numel() == 0:
+        empty = delta.new_zeros(0)
+        return float("nan"), empty, float("nan"), "degenerate", requested, float("nan"), 0.0
+
+    m_i = float(delta.numel())
+    r_i = float(tied_minimum_count(delta))
+
+    # All distances equal → uniform is the only distribution; ESS = m_i = r_i.
     if float(delta.max() - delta.min()) < 1e-12:
         q = torch.full_like(delta, 1.0 / delta.numel())
-        ess = float(delta.numel())
-        status = "tied_uniform"
-        return 1.0, q, ess, status
+        return 1.0, q, m_i, "tied_uniform", requested, m_i, r_i
+
+    # Clip requested target into attainable [r_i, m_i].
+    effective = min(max(requested, r_i), m_i)
+    clipped = abs(effective - requested) > 1e-9
 
     # ESS decreases as τ decreases (more peaked). Bounds:
-    ess_lo, q_lo = _ess_from_tau(delta, math.exp(log_lo))  # small τ → small ESS
-    ess_hi, q_hi = _ess_from_tau(delta, math.exp(log_hi))  # large τ → large ESS
+    ess_lo, q_lo = _ess_from_tau(delta, math.exp(log_lo))  # small τ → ~r_i
+    ess_hi, q_hi = _ess_from_tau(delta, math.exp(log_hi))  # large τ → ~m_i
 
     if not math.isfinite(ess_lo) or not math.isfinite(ess_hi):
         q = torch.full_like(delta, 1.0 / delta.numel())
-        return 1.0, q, float(delta.numel()), "degenerate"
+        return 1.0, q, m_i, "degenerate", requested, effective, r_i
 
-    # Target above max attainable (near-uniform)
-    if ess_target >= ess_hi - tol:
-        return math.exp(log_hi), q_hi, ess_hi, "unattainable_high"
-    # Target below min attainable (very peaked)
-    if ess_target <= ess_lo + tol:
-        return math.exp(log_lo), q_lo, ess_lo, "unattainable_low"
+    # Prefer analytic bounds r_i / m_i over numerical extremes.
+    attain_lo = max(ess_lo, r_i)
+    attain_hi = min(ess_hi, m_i)
+
+    if effective >= attain_hi - tol:
+        status = "unattainable_high" if clipped or requested > attain_hi + tol else (
+            "clipped" if clipped else "ok"
+        )
+        return math.exp(log_hi), q_hi, ess_hi, status, requested, effective, r_i
+    if effective <= attain_lo + tol:
+        status = "unattainable_low" if clipped or requested < attain_lo - tol else (
+            "clipped" if clipped else "ok"
+        )
+        return math.exp(log_lo), q_lo, ess_lo, status, requested, effective, r_i
 
     lo, hi = log_lo, log_hi
     best_tau, best_q, best_ess = math.exp(hi), q_hi, ess_hi
@@ -133,17 +163,20 @@ def fit_bandwidth_ess(
         tau = math.exp(mid)
         ess, q = _ess_from_tau(delta, tau)
         if not math.isfinite(ess):
-            return best_tau, best_q, best_ess, "degenerate"
+            status = "degenerate"
+            return best_tau, best_q, best_ess, status, requested, effective, r_i
         best_tau, best_q, best_ess = tau, q, ess
-        if abs(ess - ess_target) <= tol:
-            return tau, q, ess, "ok"
-        # ESS increases with τ
-        if ess < ess_target:
+        if abs(ess - effective) <= tol:
+            status = "clipped" if clipped else "ok"
+            return tau, q, ess, status, requested, effective, r_i
+        if ess < effective:
             lo = mid
         else:
             hi = mid
-    status = "ok" if abs(best_ess - ess_target) <= 2 * tol else "unattainable_high"
-    return best_tau, best_q, best_ess, status
+    status = "clipped" if clipped else (
+        "ok" if abs(best_ess - effective) <= 2 * tol else "unattainable_high"
+    )
+    return best_tau, best_q, best_ess, status, requested, effective, r_i
 
 
 def build_knn_blockwise(
@@ -200,9 +233,6 @@ def build_knn_blockwise(
             global_rows = idx[start:stop].cpu()
             knn_idx[global_rows, :local_M] = top_global.cpu()
             knn_sim[global_rows, :local_M] = top_sim.cpu()
-            if local_M < M_eff:
-                # Leave remaining slots as -1 / -inf (invalid)
-                pass
 
     return knn_idx, knn_sim
 
@@ -214,7 +244,11 @@ def build_neighborhood_tables(
     eligibility_groups: Optional[Sequence[Optional[object]]] = None,
     device: Optional[torch.device] = None,
 ) -> NeighborhoodTables:
-    """Build top-M tables + adaptive-kernel probabilities for one modality."""
+    """Build top-M tables + adaptive-kernel probabilities for one modality.
+
+    An anchor is valid iff it has at least ``K`` eligible neighbors (so that
+    sampling ``K`` distinct negatives without replacement is always possible).
+    """
     knn_idx, knn_sim = build_knn_blockwise(
         C,
         cfg.M,
@@ -224,6 +258,7 @@ def build_neighborhood_tables(
     )
     N, M_eff = knn_idx.shape
     knn_dist = cosine_distance_from_sim(knn_sim)
+    K = int(cfg.K)
 
     kernel_probs = torch.zeros(N, M_eff, dtype=torch.float32)
     bandwidths = torch.full((N,), float("nan"), dtype=torch.float32)
@@ -231,8 +266,11 @@ def build_neighborhood_tables(
     eligible_sizes = torch.zeros(N, dtype=torch.long)
     valid_anchor = torch.zeros(N, dtype=torch.bool)
     ess_status: List[str] = []
+    requested_t = torch.full((N,), float(cfg.ess_target), dtype=torch.float32)
+    effective_t = torch.full((N,), float("nan"), dtype=torch.float32)
+    r_bounds = torch.full((N,), float("nan"), dtype=torch.float32)
+    m_bounds = torch.full((N,), float("nan"), dtype=torch.float32)
 
-    # Eligible sizes
     if eligibility_groups is None:
         eligible_sizes[:] = N - 1
     else:
@@ -245,11 +283,15 @@ def build_neighborhood_tables(
     for i in range(N):
         valid_cols = knn_idx[i] >= 0
         n_valid = int(valid_cols.sum().item())
-        if n_valid < 1 or eligible_sizes[i] < 1:
-            ess_status.append("degenerate")
+        m_bounds[i] = float(n_valid)
+
+        # Valid for training only when >= K eligible neighbors exist.
+        if n_valid < K or int(eligible_sizes[i]) < K:
+            ess_status.append("insufficient_neighbors")
             continue
+
         delta = knn_dist[i, valid_cols]
-        tau, q, ess, status = fit_bandwidth_ess(
+        tau, q, ess, status, req, eff, r_i = fit_bandwidth_ess(
             delta,
             cfg.ess_target,
             tol=cfg.ess_tol,
@@ -260,6 +302,9 @@ def build_neighborhood_tables(
         kernel_probs[i, valid_cols] = q
         bandwidths[i] = tau
         realized_ess[i] = ess
+        requested_t[i] = req
+        effective_t[i] = eff
+        r_bounds[i] = r_i
         valid_anchor[i] = True
         ess_status.append(status)
 
@@ -273,4 +318,8 @@ def build_neighborhood_tables(
         eligible_sizes=eligible_sizes,
         valid_anchor_mask=valid_anchor,
         ess_status=ess_status,
+        requested_ess_target=requested_t,
+        effective_ess_target=effective_t,
+        ess_lower_bound=r_bounds,
+        ess_upper_bound=m_bounds,
     )

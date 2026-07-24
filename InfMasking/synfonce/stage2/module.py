@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Union
+from collections import defaultdict
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
-import torch.nn as nn
 from pytorch_lightning import LightningModule
+from torch.utils.data import Sampler
 
 from synfonce.stage2.assets import load_stage2_assets
 from synfonce.stage2.candidates import fuse_candidates_for_direction
 from synfonce.stage2.contracts import (
+    BatchInvarianceError,
+    BatchInvariancePolicy,
     CandidateMode,
+    CheckpointProvenanceError,
     ContrastSpace,
     EncodedModality,
     FrozenFusionBackend,
@@ -22,8 +25,39 @@ from synfonce.stage2.contracts import (
     Stage2ObjectiveConfig,
 )
 from synfonce.stage2.diagnostics import condition_only_retrieval
-from synfonce.stage2.objective import Stage2Objective, preservation_loss
+from synfonce.stage2.objective import Stage2Objective
+from synfonce.stage2.repro import augmentation_seed
 from synfonce.stage2.sampling import sample_candidate_ids
+
+
+def _group_by_compatibility(
+    adapter: PairedDatasetAdapter, indices: Sequence[int]
+) -> List[List[int]]:
+    """Split indices into homogeneous batch-compatibility groups."""
+    policy = adapter.batch_invariance_policy
+    if policy != BatchInvariancePolicy.EXACT_LENGTH_HOMOGENEOUS_BATCHES:
+        return [list(indices)]
+    groups: Dict[Any, List[int]] = defaultdict(list)
+    for i in indices:
+        k = adapter.batch_compatibility_key(int(i))
+        if k is None:
+            raise BatchInvarianceError(
+                "exact_length_homogeneous_batches requires batch_compatibility_key"
+            )
+        groups[k].append(int(i))
+    return list(groups.values())
+
+
+def _eligible_group_for_anchor(
+    adapter: PairedDatasetAdapter, anchor: int, n: int
+) -> List[int]:
+    """Indices sharing the anchor's eligibility_key (excluding none-unconstrained)."""
+    key = adapter.eligibility_key(anchor)
+    if key is None:
+        return [j for j in range(n) if j != anchor]
+    return [
+        j for j in range(n) if j != anchor and adapter.eligibility_key(j) == key
+    ]
 
 
 class Stage2SynFoNCEModule(LightningModule):
@@ -41,6 +75,8 @@ class Stage2SynFoNCEModule(LightningModule):
         experiment_seed: int = 0,
         optim_kwargs: Optional[Dict[str, Any]] = None,
         assert_optimizer_params: bool = True,
+        expected_checkpoint_sha256: Optional[str] = None,
+        fusion_chunk_size: int = 32,
     ) -> None:
         super().__init__()
         self.backend = backend
@@ -52,6 +88,14 @@ class Stage2SynFoNCEModule(LightningModule):
         self.experiment_seed = int(experiment_seed)
         self.optim_kwargs = optim_kwargs or {"lr": 1e-4, "weight_decay": 0.0}
         self.assert_optimizer_params = assert_optimizer_params
+        self.fusion_chunk_size = int(fusion_chunk_size)
+        self.expected_checkpoint_sha256 = expected_checkpoint_sha256
+
+        if expected_checkpoint_sha256 is None:
+            raise CheckpointProvenanceError(
+                "Stage2SynFoNCEModule requires expected_checkpoint_sha256 so "
+                "the asset's stage-one checkpoint identity is enforced"
+            )
 
         asset = load_stage2_assets(
             self.assets_path,
@@ -60,6 +104,7 @@ class Stage2SynFoNCEModule(LightningModule):
                 adapter.sample_signature(i) for i in range(len(adapter))
             ],
             expected_modality_names=list(adapter.modality_names),
+            expected_checkpoint_sha256=expected_checkpoint_sha256,
             required_K=geometry_K,
         )
         self.C1: torch.Tensor = asset["C1"]
@@ -73,7 +118,24 @@ class Stage2SynFoNCEModule(LightningModule):
         if self.K > stored_M:
             raise ValueError(f"K={self.K} exceeds stored M={stored_M}")
 
-        # Freeze after construction; caller may also call freeze explicitly.
+        if self.objective_cfg.beta_keep != 0.0 and self.Z0 is None:
+            raise ValueError(
+                "beta_keep > 0 requires cached stage-one Z0 in the preprocess "
+                "asset (or a separate frozen teacher). Refusing a student-as-teacher "
+                "fallback that would make L_keep identically zero."
+            )
+
+        # Union of valid anchors across enabled directions (for dataset filtering).
+        valid_any = torch.zeros(len(adapter), dtype=torch.bool)
+        for d in self.objective_cfg.enabled_directions:
+            valid_any |= self._tables_for_direction(d).valid_anchor_mask
+        self.valid_anchor_indices = valid_any.nonzero(as_tuple=False).view(-1).tolist()
+        if not self.valid_anchor_indices:
+            raise RuntimeError(
+                "No valid stage-two anchors (need >= K eligible neighbors per "
+                "enabled direction)"
+            )
+
         if hasattr(self.backend, "freeze_for_stage2"):
             self._freeze_report = self.backend.freeze_for_stage2()
         else:
@@ -84,6 +146,8 @@ class Stage2SynFoNCEModule(LightningModule):
             "K": self.K,
             "sampler": self.sampler.value,
             "experiment_seed": self.experiment_seed,
+            "expected_checkpoint_sha256": expected_checkpoint_sha256,
+            "n_valid_anchors": len(self.valid_anchor_indices),
             "objective": {
                 "lambda_base": self.objective_cfg.lambda_base,
                 "lambda_syn": self.objective_cfg.lambda_syn,
@@ -116,12 +180,11 @@ class Stage2SynFoNCEModule(LightningModule):
                 )
             if not opt_ids.issubset(fusion_ids):
                 raise AssertionError("Optimizer contains non-fusion parameters")
-        opt = torch.optim.AdamW(
+        return torch.optim.AdamW(
             params,
             lr=self.optim_kwargs.get("lr", 1e-4),
             weight_decay=self.optim_kwargs.get("weight_decay", 0.0),
         )
-        return opt
 
     def on_train_epoch_start(self) -> None:
         self.objective.set_current_epoch(int(self.current_epoch))
@@ -133,23 +196,37 @@ class Stage2SynFoNCEModule(LightningModule):
         return self.C1 if direction == 1 else self.C2
 
     def training_step(self, batch, batch_idx: int):
-        # batch: dict with "anchor_indices": LongTensor (B,)
         if isinstance(batch, dict):
-            anchors = [int(i) for i in batch["anchor_indices"].tolist()]
+            anchors_all = [int(i) for i in batch["anchor_indices"].tolist()]
         elif isinstance(batch, (list, tuple)) and len(batch) == 1:
-            anchors = [int(i) for i in batch[0].tolist()]
+            anchors_all = [int(i) for i in batch[0].tolist()]
         else:
-            anchors = [int(i) for i in batch.tolist()]
+            anchors_all = [int(i) for i in batch.tolist()]
 
-        sample_ids = [self.adapter.sample_id(a) for a in anchors]
         epoch = int(self.current_epoch)
         mode = self.objective_cfg.candidate_mode
-
         syn_directions: Dict[int, Dict[str, torch.Tensor]] = {}
         log_extra: Dict[str, torch.Tensor] = {}
+        n_valid_total = 0
 
         for d in self.objective_cfg.enabled_directions:
             tables = self._tables_for_direction(d)
+            # Per-direction valid-anchor filter.
+            anchors = [
+                a for a in anchors_all if bool(tables.valid_anchor_mask[a])
+            ]
+            n_valid_total += len(anchors)
+            log_extra[f"dir{d}_B"] = torch.tensor(float(len(anchors)))
+
+            if len(anchors) == 0:
+                # B_d = 0: skip this direction (loss renorms over present dirs).
+                continue
+
+            sample_ids = [self.adapter.sample_id(a) for a in anchors]
+            elig_per = [
+                _eligible_group_for_anchor(self.adapter, a, len(self.adapter))
+                for a in anchors
+            ]
             raw_ids = sample_candidate_ids(
                 tables,
                 anchors,
@@ -159,6 +236,7 @@ class Stage2SynFoNCEModule(LightningModule):
                 epoch=epoch,
                 sample_ids=sample_ids,
                 conditioning_direction=d,
+                eligible_indices_per_anchor=elig_per,
             )
             cand = fuse_candidates_for_direction(
                 self.adapter,
@@ -170,13 +248,13 @@ class Stage2SynFoNCEModule(LightningModule):
                 experiment_seed=self.experiment_seed,
                 epoch=epoch,
                 sample_ids=sample_ids,
+                chunk_size=self.fusion_chunk_size,
             )
             z1, z2 = cand.z_view1, cand.z_view2
             if self.objective_cfg.contrast_space == ContrastSpace.PROJECTED_ABLATION:
-                # Explicit ablation only.
-                B, C, _ = z1.shape
-                z1 = self.backend.project(z1.reshape(B * C, -1)).view(B, C, -1)
-                z2 = self.backend.project(z2.reshape(B * C, -1)).view(B, C, -1)
+                Bb, Cc, _ = z1.shape
+                z1 = self.backend.project(z1.reshape(Bb * Cc, -1)).view(Bb, Cc, -1)
+                z2 = self.backend.project(z2.reshape(Bb * Cc, -1)).view(Bb, Cc, -1)
 
             syn_directions[d] = {
                 "z_view1": z1,
@@ -194,25 +272,24 @@ class Stage2SynFoNCEModule(LightningModule):
                 for k, v in leak.items():
                     log_extra[f"dir{d}_{k}"] = v
 
-        # Base loss path (real pairs only); skip when lambda_base=0.
         base_loss = None
         if self.objective_cfg.lambda_base != 0.0:
-            base_loss = self._compute_base_on_anchors(anchors, epoch)
+            base_loss = self._compute_base_on_anchors(anchors_all, epoch)
 
-        # Preservation on unaugmented anchors
         z_theta, z0 = None, None
-        if self.objective_cfg.beta_keep != 0.0 or True:
-            z_theta, z0 = self._compute_keep_pair(anchors)
-            # Always log keep at init even if beta=0
-            pass
+        if self.objective_cfg.beta_keep != 0.0:
+            z_theta, z0 = self._compute_keep_pair(anchors_all)
+
+        if not syn_directions and base_loss is None and z_theta is None:
+            # Entire batch invalid for SynFoNCE and no other terms — zero loss.
+            return torch.zeros((), device=self.device, requires_grad=True)
 
         out = self.objective(
-            syn_directions=syn_directions,
+            syn_directions=syn_directions if syn_directions else None,
             base_loss=base_loss,
             z_theta=z_theta,
             z0=z0,
         )
-        # Logging
         to_log = {
             "loss": out["loss"],
             "base_loss": out["base_loss"],
@@ -222,8 +299,10 @@ class Stage2SynFoNCEModule(LightningModule):
             "lambda_base": out["lambda_base"],
             "beta_keep": out["beta_keep"],
             "candidate_count": torch.tensor(float(self.K + 1)),
-            "valid_syn_anchors": torch.tensor(float(len(anchors))),
-            "batch_syn_coverage": torch.tensor(1.0),
+            "valid_syn_anchors": torch.tensor(float(n_valid_total)),
+            "batch_syn_coverage": torch.tensor(
+                float(n_valid_total) / max(len(anchors_all) * len(self.objective_cfg.enabled_directions), 1)
+            ),
         }
         for d in self.objective_cfg.enabled_directions:
             for key in (
@@ -237,50 +316,47 @@ class Stage2SynFoNCEModule(LightningModule):
                 if key in out:
                     to_log[key] = out[key]
         to_log.update(log_extra)
-        if getattr(self, "_trainer", None) is not None or getattr(self, "trainer", None) is not None:
-            try:
+        try:
+            if self._trainer is not None:  # type: ignore[attr-defined]
                 self.log_dict(to_log, on_step=True, on_epoch=True, prog_bar=True)
-            except Exception:
-                pass
+        except Exception:
+            pass
         return out["loss"]
 
     def _compute_base_on_anchors(self, anchors: Sequence[int], epoch: int):
-        # Ordinary two-view augmentation path on real pairs.
+        """Base loss on real pairs, grouped by batch_compatibility_key."""
+        groups = _group_by_compatibility(self.adapter, anchors)
+        losses = []
+        for group in groups:
+            losses.append(self._base_loss_homogeneous(group, epoch))
+        return torch.stack(losses).mean()
+
+    def _base_loss_homogeneous(self, anchors: Sequence[int], epoch: int):
         v1_m0, v1_m1, v2_m0, v2_m1 = [], [], [], []
         for a in anchors:
             x1, x2 = self.adapter.load_unaugmented(a)
-            from synfonce.stage2.repro import augmentation_seed
-
+            sid = self.adapter.sample_id(a)
             s11 = augmentation_seed(
                 experiment_seed=self.experiment_seed, epoch=epoch,
-                sample_id=self.adapter.sample_id(a), modality=1, view=1,
+                sample_id=sid, modality=1, view=1,
             )
             s12 = augmentation_seed(
                 experiment_seed=self.experiment_seed, epoch=epoch,
-                sample_id=self.adapter.sample_id(a), modality=2, view=1,
+                sample_id=sid, modality=2, view=1,
             )
             s21 = augmentation_seed(
                 experiment_seed=self.experiment_seed, epoch=epoch,
-                sample_id=self.adapter.sample_id(a), modality=1, view=2,
+                sample_id=sid, modality=1, view=2,
             )
             s22 = augmentation_seed(
                 experiment_seed=self.experiment_seed, epoch=epoch,
-                sample_id=self.adapter.sample_id(a), modality=2, view=2,
+                sample_id=sid, modality=2, view=2,
             )
             v1_m0.append(self.adapter.augment_modality(0, x1, seed=s11))
             v1_m1.append(self.adapter.augment_modality(1, x2, seed=s12))
             v2_m0.append(self.adapter.augment_modality(0, x1, seed=s21))
             v2_m1.append(self.adapter.augment_modality(1, x2, seed=s22))
 
-        b1 = [
-            self.adapter.collate_modality(0, v1_m0),
-            self.adapter.collate_modality(1, v1_m1),
-        ]
-        b2 = [
-            self.adapter.collate_modality(0, v2_m0),
-            self.adapter.collate_modality(1, v2_m1),
-        ]
-        # Move tensors to device
         def _to_dev(x):
             if isinstance(x, torch.Tensor):
                 return x.to(self.device)
@@ -288,14 +364,19 @@ class Stage2SynFoNCEModule(LightningModule):
                 return [_to_dev(t) for t in x]
             return x
 
-        b1, b2 = _to_dev(b1), _to_dev(b2)
+        b1 = _to_dev([
+            self.adapter.collate_modality(0, v1_m0),
+            self.adapter.collate_modality(1, v1_m1),
+        ])
+        b2 = _to_dev([
+            self.adapter.collate_modality(0, v2_m0),
+            self.adapter.collate_modality(1, v2_m1),
+        ])
 
-        # Prefer InfMasking-style forward if available on wrapped pl module.
         plm = getattr(self.backend, "pl_module", None)
         if plm is not None and hasattr(plm, "forward") and hasattr(plm, "loss"):
             outputs = plm.forward(b1, b2)
             return plm.loss(outputs)["loss"]
-        # Synthetic / generic: fuse unaugmented-style via backend.compute_base_loss
         h1a = self.backend.encode_modality(0, b1[0])
         h2a = self.backend.encode_modality(1, b1[1])
         h1b = self.backend.encode_modality(0, b2[0])
@@ -305,36 +386,53 @@ class Stage2SynFoNCEModule(LightningModule):
         return self.backend.compute_base_loss(z1, z2)["loss"]
 
     def _compute_keep_pair(self, anchors: Sequence[int]):
-        x1s, x2s = [], []
-        z0_rows = []
-        for a in anchors:
-            x1, x2 = self.adapter.load_unaugmented(a)
-            x1s.append(x1)
-            x2s.append(x2)
-            if self.Z0 is not None:
+        """Preservation using cached Z0; groups by batch_compatibility_key."""
+        assert self.Z0 is not None
+        groups = _group_by_compatibility(self.adapter, anchors)
+        z_theta_parts, z0_parts = [], []
+        for group in groups:
+            x1s, x2s = [], []
+            z0_rows = []
+            for a in group:
+                x1, x2 = self.adapter.load_unaugmented(a)
+                x1s.append(x1)
+                x2s.append(x2)
                 z0_rows.append(self.Z0[a])
-        b1 = self.adapter.collate_modality(0, x1s)
-        b2 = self.adapter.collate_modality(1, x2s)
-        if isinstance(b1, torch.Tensor):
-            b1 = b1.to(self.device)
-        if isinstance(b2, torch.Tensor):
-            b2 = b2.to(self.device)
-        with torch.no_grad():
-            h1 = self.backend.encode_modality(0, b1)
-            h2 = self.backend.encode_modality(1, b2)
-            h1 = EncodedModality(tokens=h1.tokens.detach(), key_padding_mask=h1.key_padding_mask)
-            h2 = EncodedModality(tokens=h2.tokens.detach(), key_padding_mask=h2.key_padding_mask)
-        z_theta = self.backend.fuse_encoded(h1, h2)
-        if z0_rows:
-            z0 = torch.stack(z0_rows, dim=0).to(self.device)
-        else:
-            # Frozen teacher: recompute with no_grad fusion copy semantics
+            b1 = self.adapter.collate_modality(0, x1s)
+            b2 = self.adapter.collate_modality(1, x2s)
+            if isinstance(b1, torch.Tensor):
+                b1 = b1.to(self.device)
+            if isinstance(b2, torch.Tensor):
+                b2 = b2.to(self.device)
             with torch.no_grad():
-                z0 = self.backend.fuse_encoded(h1, h2).detach()
-        return z_theta, z0
+                h1 = self.backend.encode_modality(0, b1)
+                h2 = self.backend.encode_modality(1, b2)
+                h1 = EncodedModality(
+                    tokens=h1.tokens.detach(),
+                    key_padding_mask=(
+                        None
+                        if h1.key_padding_mask is None
+                        else h1.key_padding_mask.detach()
+                    ),
+                )
+                h2 = EncodedModality(
+                    tokens=h2.tokens.detach(),
+                    key_padding_mask=(
+                        None
+                        if h2.key_padding_mask is None
+                        else h2.key_padding_mask.detach()
+                    ),
+                )
+            z_theta_parts.append(self.backend.fuse_encoded(h1, h2))
+            z0_parts.append(torch.stack(z0_rows, dim=0).to(self.device))
+        return torch.cat(z_theta_parts, dim=0), torch.cat(z0_parts, dim=0)
 
     def extract_features(self, loader, **kwargs):
-        """Pre-projection fused features for linear probing."""
+        """Pre-projection fused features for linear probing.
+
+        Callers must supply batches that already respect the adapter's
+        batch-invariance policy (homogeneous compatibility keys when required).
+        """
         X, y = [], []
         was_training = self.training
         self.eval()
@@ -358,17 +456,90 @@ class Stage2SynFoNCEModule(LightningModule):
 
 
 class AnchorIndexDataset(torch.utils.data.Dataset):
-    """Minimal dataset yielding training indices for Stage2SynFoNCEModule."""
+    """Dataset yielding training indices.
 
-    def __init__(self, n: int) -> None:
-        self.n = int(n)
+    Prefer constructing with ``valid_indices`` so rare/ineligible groups that
+    cannot support K negatives are excluded from training.
+    """
+
+    def __init__(
+        self,
+        n: Optional[int] = None,
+        valid_indices: Optional[Sequence[int]] = None,
+    ) -> None:
+        if valid_indices is not None:
+            self.indices = [int(i) for i in valid_indices]
+        elif n is not None:
+            self.indices = list(range(int(n)))
+        else:
+            raise ValueError("Provide n or valid_indices")
 
     def __len__(self) -> int:
-        return self.n
+        return len(self.indices)
 
     def __getitem__(self, idx: int) -> int:
-        return int(idx)
+        return self.indices[idx]
 
 
 def collate_anchor_indices(samples: List[int]) -> Dict[str, torch.Tensor]:
     return {"anchor_indices": torch.tensor(samples, dtype=torch.long)}
+
+
+class CompatibilityBatchSampler(Sampler[List[int]]):
+    """Yield mini-batches homogeneous in ``batch_compatibility_key``.
+
+    Used when ``batch_invariance_policy == exact_length_homogeneous_batches``.
+    """
+
+    def __init__(
+        self,
+        adapter: PairedDatasetAdapter,
+        indices: Sequence[int],
+        batch_size: int,
+        *,
+        shuffle: bool = True,
+        seed: int = 0,
+        drop_last: bool = False,
+    ) -> None:
+        self.adapter = adapter
+        self.batch_size = int(batch_size)
+        self.shuffle = shuffle
+        self.seed = int(seed)
+        self.drop_last = drop_last
+        self.epoch = 0
+        groups: Dict[Any, List[int]] = defaultdict(list)
+        for i in indices:
+            k = adapter.batch_compatibility_key(int(i))
+            if k is None:
+                raise BatchInvarianceError(
+                    "CompatibilityBatchSampler requires batch_compatibility_key"
+                )
+            groups[k].append(int(i))
+        self.groups = list(groups.values())
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def __iter__(self):
+        g = torch.Generator().manual_seed(self.seed + self.epoch)
+        group_order = torch.randperm(len(self.groups), generator=g).tolist() if self.shuffle else list(range(len(self.groups)))
+        for gi in group_order:
+            members = list(self.groups[gi])
+            if self.shuffle:
+                perm = torch.randperm(len(members), generator=g).tolist()
+                members = [members[i] for i in perm]
+            for start in range(0, len(members), self.batch_size):
+                batch = members[start : start + self.batch_size]
+                if len(batch) < self.batch_size and self.drop_last:
+                    continue
+                yield batch
+
+    def __len__(self) -> int:
+        total = 0
+        for members in self.groups:
+            n = len(members)
+            if self.drop_last:
+                total += n // self.batch_size
+            else:
+                total += (n + self.batch_size - 1) // self.batch_size
+        return total

@@ -59,18 +59,22 @@ def test_eligibility_respected():
 
 def test_ess_solver_reaches_target():
     delta = torch.tensor([0.01, 0.05, 0.1, 0.2, 0.4, 0.5, 0.7, 0.9])
-    tau, q, ess, status = fit_bandwidth_ess(delta, ess_target=4.0, tol=0.1)
-    assert status in {"ok", "unattainable_high", "unattainable_low"}
+    tau, q, ess, status, req, eff, r_i = fit_bandwidth_ess(delta, ess_target=4.0, tol=0.1)
+    assert status in {"ok", "unattainable_high", "unattainable_low", "clipped"}
     assert torch.isfinite(q).all()
-    assert abs(ess - 4.0) < 0.5 or status.startswith("unattainable")
+    assert req == 4.0
+    assert r_i >= 1.0
+    assert abs(ess - eff) < 0.5 or status.startswith("unattainable")
 
 
 def test_tied_distances_finite():
     delta = torch.ones(5)
-    tau, q, ess, status = fit_bandwidth_ess(delta, ess_target=3.0)
+    tau, q, ess, status, req, eff, r_i = fit_bandwidth_ess(delta, ess_target=3.0)
     assert status == "tied_uniform"
     assert torch.isfinite(q).all()
     assert abs(ess - 5.0) < 1e-5
+    assert r_i == 5.0
+    assert eff == 5.0
 
 
 def test_sampling_without_replacement_and_determinism():
