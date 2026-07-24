@@ -1,0 +1,14 @@
+# @package _global_
+# MUSTARD (internal alias: sarcasm) stage-two SynFoNCE benchmark config.
+# Same 371/300 widths as UR-FUNNY, but stage-one uses MUSTARD mask/weight-decay settings.
+#
+# Usage:
+#   python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mustard mode=preprocess seed=42
+
+defaults:
+  - synfonce_stage2_affect_base
+  - _self_
+
+name: SynFoNCEStage2MUSTARD
+benchmark: mustard
+output_root: /tmpdir/bellingr/runs/synfonce_stage2_mustard

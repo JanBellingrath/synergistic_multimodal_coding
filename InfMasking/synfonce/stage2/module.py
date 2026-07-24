@@ -375,6 +375,17 @@ class Stage2SynFoNCEModule(LightningModule):
 
         plm = getattr(self.backend, "pl_module", None)
         if plm is not None and hasattr(plm, "forward") and hasattr(plm, "loss"):
+            # InfMasking base loss may depend on current/total epoch counts.
+            if hasattr(plm, "set_current_epoch"):
+                plm.set_current_epoch(int(epoch))
+            if hasattr(plm, "set_total_epochs"):
+                total = -100
+                try:
+                    if self._trainer is not None:  # type: ignore[attr-defined]
+                        total = int(self.trainer.max_epochs)
+                except Exception:
+                    total = -100
+                plm.set_total_epochs(total)
             outputs = plm.forward(b1, b2)
             return plm.loss(outputs)["loss"]
         h1a = self.backend.encode_modality(0, b1[0])
