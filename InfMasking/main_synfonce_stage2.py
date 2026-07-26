@@ -51,7 +51,9 @@ from synfonce.stage2.eval_probe import (
     Stage2LinearProbeCallback,
     make_supervised_loader,
     run_linear_probe,
+    run_mosi_coarse_probes,
 )
+from synfonce.stage2.mosi_labels import MOSI_COARSE_NS, MOSI_SELECTION_N
 from synfonce.stage2.module import (
     AnchorIndexDataset,
     CompatibilityBatchSampler,
@@ -618,13 +620,30 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
             "fusion_transformer_path": str(selected_fusion_path),
             "best_model_path": selection.get("best_model_path"),
         }
+        if probe_cb.mosi_coarse:
+            meta["probe_label_scheme"] = "mosi_coarse"
+            meta["probe_coarse_ns"] = list(MOSI_COARSE_NS)
+            meta["probe_selection_n"] = int(MOSI_SELECTION_N)
+            meta["initial_val_coarse"] = probe_cb.initial_coarse
+            meta["best_trained_val_coarse"] = probe_cb.best_trained_coarse
+            meta["probe_history"] = probe_cb.history
+            # For MOSI, acc1 in selection/checkpoints is 7-class accuracy.
+            meta["acc1_means"] = f"acc{MOSI_SELECTION_N}"
         (output_dir / "train_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-        print(
-            f"Selected stage-two checkpoint: type={selection['selected_type']} "
-            f"epoch={selection['best_epoch']} "
-            f"initial_val_acc1={selection['initial_val_acc1']:.4f} "
-            f"best_val_acc1={selection['best_val_acc1']:.4f}"
-        )
+        if probe_cb.mosi_coarse:
+            print(
+                f"Selected stage-two checkpoint: type={selection['selected_type']} "
+                f"epoch={selection['best_epoch']} "
+                f"initial_val_acc{MOSI_SELECTION_N}={selection['initial_val_acc1']:.4f} "
+                f"best_val_acc{MOSI_SELECTION_N}={selection['best_val_acc1']:.4f}"
+            )
+        else:
+            print(
+                f"Selected stage-two checkpoint: type={selection['selected_type']} "
+                f"epoch={selection['best_epoch']} "
+                f"initial_val_acc1={selection['initial_val_acc1']:.4f} "
+                f"best_val_acc1={selection['best_val_acc1']:.4f}"
+            )
         return
 
     if cfg.mode == "test":
@@ -711,14 +730,16 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
             return s1_module.extract_features(loader)
 
         # Final testing: official validation features choose probe regularization.
-        stage1_scores = run_linear_probe(
+        mosi_coarse = spec.dataset_alias == "mosi"
+        probe_fn = run_mosi_coarse_probes if mosi_coarse else run_linear_probe
+        stage1_scores = probe_fn(
             _extract_s1,
             train_loader_sup,
             test_loader,
             probe_val_loader=val_loader_sup,
             fastsearch=False,
         )
-        stage2_scores = run_linear_probe(
+        stage2_scores = probe_fn(
             module2.extract_features,
             train_loader_sup,
             test_loader,
@@ -752,6 +773,27 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
         out_jsonl = output_dir / "test_result.jsonl"
         write_results_jsonl([row], out_jsonl)
         write_results_csv([row], output_dir / "test_result.csv")
+        if mosi_coarse:
+            coarse_payload = {
+                "probe_label_scheme": "mosi_coarse",
+                "probe_coarse_ns": list(MOSI_COARSE_NS),
+                "probe_selection_n": int(MOSI_SELECTION_N),
+                "note": (
+                    "acc1 in test_result.* is 7-class accuracy; "
+                    "see stage1_test_coarse / stage2_test_coarse for all n."
+                ),
+                "stage1_test_coarse": stage1_scores,
+                "stage2_test_coarse": stage2_scores,
+                "deltas": {
+                    f"acc{n}": float(stage2_scores.get(f"acc{n}", float("nan")))
+                    - float(stage1_scores.get(f"acc{n}", float("nan")))
+                    for n in MOSI_COARSE_NS
+                },
+            }
+            (output_dir / "coarse_probe_test.json").write_text(
+                json.dumps(coarse_payload, indent=2) + "\n"
+            )
+            print(json.dumps(coarse_payload, indent=2))
         print(json.dumps(row.to_dict(), indent=2))
         return
 

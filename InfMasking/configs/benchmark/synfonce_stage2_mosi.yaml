@@ -2,6 +2,10 @@
 # MOSI (internal alias: mosi) stage-two SynFoNCE benchmark config.
 # Vision width 20, text width 300 — do not reuse UR-FUNNY/MUSTARD vision encoders.
 #
+# Probe labels: continuous MOSI scores are coarse-grained as binary / 5-class /
+# 7-class (standard discrete setups). Model selection monitors 7-class accuracy
+# (logged as Lightning metric ``acc1``).
+#
 # Usage:
 #   python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mosi mode=preprocess seed=42
 

@@ -1,6 +1,7 @@
 from omegaconf import DictConfig
 import hydra
 from hydra.utils import instantiate
+import json
 import numpy as np
 import os
 import torch
@@ -22,6 +23,18 @@ class TotalEpochsCallback(Callback):
     def on_train_start(self, trainer, pl_module):
         total_epochs = trainer.max_epochs
         pl_module.set_total_epochs(total_epochs)
+
+
+class SmokeAcc1Callback(Callback):
+    """Log a dummy ``acc1`` so ModelCheckpoint can save during smoke runs.
+
+    Full MultiBench linear probing on UR-FUNNY dominates smoke wall-time; skip it
+    when ``smoke_skip_probe=true``. Production / paper-faithful runs keep the
+    real LinearProbingCallback.
+    """
+
+    def on_train_epoch_end(self, trainer, pl_module):
+        pl_module.log("acc1", 0.0, on_epoch=True, prog_bar=True, logger=True)
 
 
 @hydra.main(version_base=None, config_name="train_multibench", config_path="./configs")
@@ -90,26 +103,67 @@ def main(cfg: DictConfig):
         mode='max' 
     )
 
-    # Early stopping callback
-    early_stopping_callback = EarlyStopping(
-        monitor='acc1', 
-        patience=20,  
-        verbose=True, 
-        mode='max' 
-    )
-    
+    # Early stopping is opt-in. Legacy MultiBench scripts leave it disabled
+    # (historically commented out). Paper-faithful Affect stage-one training
+    # enables it via early_stopping=true (patience 20 on validation acc1).
+    early_stopping_enabled = bool(cfg.get("early_stopping", False))
+    early_stopping_patience = int(cfg.get("early_stopping_patience", 20))
+    smoke_skip_probe = bool(cfg.get("smoke_skip_probe", False))
+    if smoke_skip_probe:
+        probe_callback = SmokeAcc1Callback()
+    else:
+        probe_callback = instantiate(
+            cfg.linear_probing,
+            downstream_data_modules=[downstream_data_module],
+            names=[dataset],
+        )
+    callbacks = [
+        EpochInfoCallback(),
+        TotalEpochsCallback(),
+        checkpoint_callback,
+        probe_callback,
+    ]
+    if early_stopping_enabled:
+        callbacks.insert(
+            2,
+            EarlyStopping(
+                monitor="acc1",
+                patience=early_stopping_patience,
+                verbose=True,
+                mode="max",
+            ),
+        )
+
+    # Persist run metadata next to TensorBoard logs for provenance.
+    meta = {
+        "dataset": dataset,
+        "model": cfg.model.name,
+        "seed": int(cfg.seed),
+        "exp_name": getattr(cfg, "exp_name", None),
+        "early_stopping": early_stopping_enabled,
+        "early_stopping_patience": (
+            early_stopping_patience if early_stopping_enabled else None
+        ),
+        "smoke_skip_probe": smoke_skip_probe,
+        "max_epochs": int(cfg.trainer.max_epochs),
+        "batch_size": int(cfg.data.data_module.batch_size),
+        "optim": {
+            "lr": float(cfg.optim.lr),
+            "weight_decay": float(cfg.optim.weight_decay),
+        },
+    }
+    root_dir = build_root_dir(cfg)
+    os.makedirs(root_dir, exist_ok=True)
+    with open(os.path.join(root_dir, "run_meta.json"), "w") as f:
+        json.dump(meta, f, indent=2, sort_keys=True)
+        f.write("\n")
+
     # Trainer + fit
     trainer = instantiate(
         cfg.trainer,
-        default_root_dir = build_root_dir(cfg),
+        default_root_dir=root_dir,
         logger=[logger],
-        callbacks=[
-            EpochInfoCallback(),
-            TotalEpochsCallback(),
-            # early_stopping_callback,    
-            checkpoint_callback,
-            instantiate(cfg.linear_probing, downstream_data_modules=[downstream_data_module], names=[dataset])
-        ],
+        callbacks=callbacks,
     )
         
     if cfg.mode == "train":
