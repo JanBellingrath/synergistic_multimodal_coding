@@ -16,20 +16,30 @@ from synfonce.stage2.backends import InfMaskingFusionBackend
 from synfonce.stage2.contracts import PoolingConfig
 
 
-def build_affect_infmasking(spec: AffectBenchmarkSpec) -> InfMasking:
-    """Construct InfMasking matching the MultiBench experiment for ``spec``."""
+def build_affect_infmasking(
+    spec: AffectBenchmarkSpec,
+    *,
+    pad_value: Optional[float] = None,
+) -> InfMasking:
+    """Construct InfMasking matching the MultiBench experiment for ``spec``.
+
+    ``pad_value`` mirrors stage-one ``MASK_PADDING=1`` (Affect collate uses 0).
+    Default ``None`` preserves the legacy unmasked-pad path.
+    """
     encoders: List[nn.Module] = [
         Transformer(
             n_features=int(spec.vision_width),
             dim=int(spec.hidden_width),
             max_seq_length=int(spec.max_seq_length),
             positional_encoding=bool(spec.positional_encoding),
+            pad_value=pad_value,
         ),
         Transformer(
             n_features=int(spec.text_width),
             dim=int(spec.hidden_width),
             max_seq_length=int(spec.max_seq_length),
             positional_encoding=bool(spec.positional_encoding),
+            pad_value=pad_value,
         ),
     ]
     encoder = InfFusion(
@@ -146,16 +156,54 @@ def _validate_checkpoint_hparams(
     return warnings
 
 
+def _infer_pad_value_from_ckpt(ckpt: Dict[str, Any]) -> Optional[float]:
+    """Read ``pad_value`` from saved Hydra hparams when present."""
+    hp = ckpt.get("hyper_parameters") or ckpt.get("hparams")
+    if hp is None:
+        return None
+    try:
+        from omegaconf import OmegaConf
+
+        if OmegaConf.is_config(hp):
+            hp = OmegaConf.to_container(hp, resolve=True)
+    except Exception:
+        pass
+    if not isinstance(hp, dict):
+        return None
+    candidates: List[Any] = [hp]
+    for key in ("data", "data_module", "model", "cfg"):
+        if key in hp and isinstance(hp[key], dict):
+            candidates.append(hp[key])
+    # Dataset-scoped encoder lists: humor/mosi/sarcasm.encoders.*.pad_value
+    for blob in list(candidates):
+        if not isinstance(blob, dict):
+            continue
+        for ds in ("humor", "mosi", "sarcasm", "mosei"):
+            encoders = blob.get(ds, {})
+            if isinstance(encoders, dict):
+                encoders = encoders.get("encoders")
+            if not isinstance(encoders, (list, tuple)):
+                continue
+            for enc in encoders:
+                if isinstance(enc, dict) and enc.get("pad_value") is not None:
+                    return float(enc["pad_value"])
+    return None
+
+
 def load_affect_stage1_checkpoint(
     checkpoint_path: Union[str, Path],
     spec: Union[AffectBenchmarkSpec, str],
     *,
     strict: bool = True,
+    pad_value: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build the Affect InfMasking module and strict-load a stage-one checkpoint.
 
     Returns ``{"module", "backend", "load_report", "missing_keys", "unexpected_keys", "spec"}``.
     Fails if ``strict`` and any encoder / fusion / head keys are missing or unexpected.
+
+    ``pad_value`` defaults to the value stored in checkpoint hparams (masked-pad
+    stage-one runs), else ``None`` (legacy unmasked pads).
     """
     if isinstance(spec, str):
         spec = get_affect_spec(spec)
@@ -163,8 +211,10 @@ def load_affect_stage1_checkpoint(
     if not path.is_file():
         raise FileNotFoundError(path)
 
-    module = build_affect_infmasking(spec)
     ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    if pad_value is None and isinstance(ckpt, dict):
+        pad_value = _infer_pad_value_from_ckpt(ckpt)
+    module = build_affect_infmasking(spec, pad_value=pad_value)
     hparam_warnings: List[str] = []
     if isinstance(ckpt, dict):
         hparam_warnings = _validate_checkpoint_hparams(ckpt, spec)
@@ -217,6 +267,7 @@ def load_affect_stage1_checkpoint(
         "load_report": {
             "dataset_alias": spec.dataset_alias,
             "display_name": spec.display_name,
+            "pad_value": pad_value,
             "missing_keys": list(missing),
             "unexpected_keys": list(unexpected),
             "critical_missing": critical_missing,

@@ -90,7 +90,18 @@ if [[ ! -f "${ASSETS}" ]]; then
     "${DATA_ARGS[@]}"
 fi
 
+# Optional Hydra overrides, e.g.:
+#   EXTRA_HYDRA="objective.beta_keep=0.5 early_stopping_patience=5"
+EXTRA_HYDRA_ARGS=()
+if [[ -n "${EXTRA_HYDRA:-}" ]]; then
+  # shellcheck disable=SC2206
+  EXTRA_HYDRA_ARGS=(${EXTRA_HYDRA})
+fi
+
 echo "--- train ---"
+if ((${#EXTRA_HYDRA_ARGS[@]})); then
+  echo "  EXTRA_HYDRA: ${EXTRA_HYDRA_ARGS[*]}"
+fi
 python3 main_synfonce_stage2.py \
   --config-name="${CONFIG_NAME}" \
   mode=train \
@@ -100,7 +111,8 @@ python3 main_synfonce_stage2.py \
   stage2_assets_path="${ASSETS}" \
   "${STAGE1_ARGS[@]}" \
   "${DATA_ARGS[@]}" \
-  "${VARIANT_EXTRA[@]}"
+  "${VARIANT_EXTRA[@]}" \
+  "${EXTRA_HYDRA_ARGS[@]}"
 
 date -u +"%Y-%m-%dT%H:%M:%SZ" >"${DONE_MARKER}"
 echo "=== Finished stage-two ${BENCHMARK} seed=${SEED} variant=${VARIANT} ==="

@@ -151,6 +151,105 @@ def test_run_linear_probe_accepts_official_val_loader():
     assert "probe_val_loader" in sig.parameters
 
 
+def test_parse_checkpoint_metrics_all_and_subset():
+    from synfonce.stage2.mosi_checkpoint_metrics import (
+        MOSI_CHECKPOINT_METRICS_ALL,
+        parse_checkpoint_metrics,
+        select_best_for_metric,
+    )
+
+    assert parse_checkpoint_metrics("all") == list(MOSI_CHECKPOINT_METRICS_ALL)
+    assert parse_checkpoint_metrics("mae,corr,acc2_nonzero") == [
+        "mae",
+        "corr",
+        "acc2_nonzero",
+    ]
+    assert parse_checkpoint_metrics(["acc1", "infmasking_balanced_acc"]) == [
+        "acc1",
+        "infmasking_balanced_acc",
+    ]
+
+    # Prefer init when MAE is better (lower) at init, or trained ckpt missing.
+    sel = select_best_for_metric(
+        metric="mae",
+        initial=0.90,
+        best_trained=0.95,
+        best_trained_epoch=3,
+        trained_ckpt_path="/no/such.ckpt",
+        init_fusion_path="/tmp/init.pt",
+    )
+    assert sel["selected_type"] == "init"
+
+
+def test_select_best_metric_prefers_trained_when_better(tmp_path: Path):
+    from synfonce.stage2.mosi_checkpoint_metrics import select_best_for_metric
+
+    ckpt = tmp_path / "epoch=02-acc2_nonzero=0.8000.ckpt"
+    ckpt.write_bytes(b"x")
+    sel = select_best_for_metric(
+        metric="acc2_nonzero",
+        initial=0.70,
+        best_trained=0.80,
+        best_trained_epoch=2,
+        trained_ckpt_path=str(ckpt),
+        init_fusion_path=str(tmp_path / "init.pt"),
+    )
+    assert sel["selected_type"] == "trained"
+    assert sel["best_epoch"] == 2
+
+
+def test_select_best_metric_mae_min_mode(tmp_path: Path):
+    from synfonce.stage2.mosi_checkpoint_metrics import select_best_for_metric
+
+    ckpt = tmp_path / "epoch=04-mae=0.8000.ckpt"
+    ckpt.write_bytes(b"x")
+    sel = select_best_for_metric(
+        metric="mae",
+        initial=1.0,
+        best_trained=0.8,
+        best_trained_epoch=4,
+        trained_ckpt_path=str(ckpt),
+        init_fusion_path=str(tmp_path / "init.pt"),
+    )
+    assert sel["selected_type"] == "trained"
+    # Tie → prefer init
+    sel2 = select_best_for_metric(
+        metric="mae",
+        initial=0.8,
+        best_trained=0.8,
+        best_trained_epoch=4,
+        trained_ckpt_path=str(ckpt),
+        init_fusion_path=str(tmp_path / "init.pt"),
+    )
+    assert sel2["selected_type"] == "init"
+
+
+def test_run_mosi_full_val_metrics_from_features_smoke():
+    """Ridge + InfMasking metrics reuse mosi_full_eval on synthetic features."""
+    import torch
+    from synfonce.stage2.eval_probe import run_mosi_full_val_metrics_from_features
+
+    torch.manual_seed(0)
+    n_tr, n_va, d = 40, 20, 8
+    y_tr = torch.linspace(-2.5, 2.5, n_tr)
+    y_va = torch.linspace(-2.0, 2.0, n_va)
+    H_tr = torch.randn(n_tr, d) + y_tr.unsqueeze(1) * 0.3
+    H_va = torch.randn(n_va, d) + y_va.unsqueeze(1) * 0.3
+    scores = run_mosi_full_val_metrics_from_features(
+        H_tr, y_tr, H_va, y_va, device=torch.device("cpu")
+    )
+    for key in (
+        "mae",
+        "corr",
+        "ridge_acc7",
+        "acc2_nonzero",
+        "infmasking_balanced_acc",
+    ):
+        assert key in scores
+        assert scores[key] == scores[key]
+    assert scores["mae"] >= 0.0
+
+
 def test_init_fusion_is_selectable_candidate_metadata(tmp_path: Path):
     """train_meta-shaped selection records init as a candidate."""
     meta = {

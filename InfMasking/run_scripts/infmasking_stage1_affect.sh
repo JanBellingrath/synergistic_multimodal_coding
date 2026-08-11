@@ -10,6 +10,11 @@
 #   BENCHMARK=mustard SMOKE=1 SEEDS="42" bash run_scripts/infmasking_stage1_affect.sh
 # Uses 1 epoch and limited train/val batches so UR-FUNNY does not take ages.
 #
+# Proper pad masking (attention ignores collate zeros; default off = legacy):
+#   MASK_PADDING=1 BENCHMARK=urfunny SEEDS="42" bash run_scripts/infmasking_stage1_affect.sh
+# When MASK_PADDING=1 and BASELINE_ROOT is unset, writes under
+#   ${HOME}/runs/infmasking_multibench_affective_baseline_masked_pad
+#
 # Layout (required by stage-two discovery):
 #   ${BASELINE_ROOT}/InfMasking/{humor|mosi|sarcasm}/seed_${SEED}/
 #     logs/version_*/checkpoints/*acc1=*.ckpt
@@ -25,7 +30,12 @@ CODE_DIR="${CODE_DIR:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 BENCHMARK="${BENCHMARK:?Set BENCHMARK=urfunny|mosi|mustard}"
 SEEDS="${SEEDS:-42 43 44 45 46}"
 USER_NAME="${USER:-$(whoami)}"
-BASELINE_ROOT="${BASELINE_ROOT:-${HOME}/runs/infmasking_multibench_affective_baseline}"
+MASK_PADDING="${MASK_PADDING:-0}"
+if [[ "${MASK_PADDING}" == "1" || "${MASK_PADDING}" == "true" ]]; then
+  BASELINE_ROOT="${BASELINE_ROOT:-${HOME}/runs/infmasking_multibench_affective_baseline_masked_pad}"
+else
+  BASELINE_ROOT="${BASELINE_ROOT:-${HOME}/runs/infmasking_multibench_affective_baseline}"
+fi
 # Paper-faithful default: early stopping on validation acc1, patience 20.
 EARLY_STOPPING="${EARLY_STOPPING:-true}"
 EARLY_STOPPING_PATIENCE="${EARLY_STOPPING_PATIENCE:-20}"
@@ -70,7 +80,8 @@ echo "Stage-one InfMasking: ${DISPLAY_NAME} (${DATASET_ALIAS})"
 echo "  vision/text widths: ${VISION_WIDTH}/${TEXT_WIDTH}"
 echo "  lr=${LR} weight_decay=${WEIGHT_DECAY} T=${TEMPERATURE} mask_lambda=${MASK_LAMBDA}"
 echo "  mask_ratio=${MASK_RATIO} num_mask=${NUM_MASK} weights=${INFMASKING_WEIGHTS:-none}"
-echo "  baseline_root=${BASELINE_ROOT} early_stopping=${EARLY_STOPPING} max_epochs=${MAX_EPOCHS}"
+echo "  mask_padding=${MASK_PADDING} baseline_root=${BASELINE_ROOT}"
+echo "  early_stopping=${EARLY_STOPPING} max_epochs=${MAX_EPOCHS}"
 echo "  seeds: ${SEEDS}"
 
 mkdir -p "${BASELINE_ROOT}" "${BASELINE_ROOT}/logs"
@@ -96,6 +107,14 @@ for SEED in ${SEEDS}; do
   EXTRA=()
   if [[ "${HAS_WEIGHTS}" == "1" ]]; then
     EXTRA+=(+model.model.loss_kwargs.weights="${INFMASKING_WEIGHTS}")
+  fi
+  # Affect collate pads with 0.0. Setting pad_value wires unimodal + fusion
+  # key_padding_mask (Transformer returns attention_mask for InfFusion).
+  if [[ "${MASK_PADDING}" == "1" || "${MASK_PADDING}" == "true" ]]; then
+    EXTRA+=(
+      "+${DATASET_ALIAS}.encoders.0.pad_value=0.0"
+      "+${DATASET_ALIAS}.encoders.1.pad_value=0.0"
+    )
   fi
 
   python3 main_multibench.py \

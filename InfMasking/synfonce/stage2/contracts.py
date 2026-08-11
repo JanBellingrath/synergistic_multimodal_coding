@@ -46,6 +46,17 @@ class SamplerBackend(str, Enum):
     ADAPTIVE_KERNEL = "adaptive_kernel"
     UNIFORM_TOPM = "uniform_topm"
     UNIFORM_ELIGIBLE = "uniform_eligible"
+    # Oracle diagnostic only: refill same-label neighborhood negatives with
+    # opposite-label candidates at similar conditioner distance.
+    OPPOSITE_LABEL_REFILL = "opposite_label_refill"
+
+
+class NegativeLabelPolicy(str, Enum):
+    """How task labels modify SynFoNCE negatives (oracle / diagnostic only)."""
+
+    NONE = "none"  # unsupervised default
+    DOWNWEIGHT = "downweight"  # multiply same-label neg weights by α
+    EXCLUDE = "exclude"  # α=0 shorthand (mask same-label negs)
 
 
 class ContrastSpace(str, Enum):
@@ -121,6 +132,9 @@ class Stage2ObjectiveConfig:
     enabled_directions: Tuple[int, ...] = (1, 2)  # 1-indexed modalities
     candidate_mode: CandidateMode = CandidateMode.COPY_ANCHOR
     contrast_space: ContrastSpace = ContrastSpace.PRE_PROJECTION
+    # Oracle interventions (labels used only when policy != none).
+    negative_label_policy: NegativeLabelPolicy = NegativeLabelPolicy.NONE
+    same_label_negative_weight: float = 1.0  # α for DOWNWEIGHT / EXCLUDE
 
 
 @dataclass

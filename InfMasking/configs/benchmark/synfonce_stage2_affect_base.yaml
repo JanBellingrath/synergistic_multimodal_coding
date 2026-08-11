@@ -50,6 +50,11 @@ optim:
 batch_size: 32
 probe_batch_size: 32
 early_stopping_patience: 10
+# Non-MOSI default: single Acc-1 checkpoint. MOSI yaml overrides to ``all``.
+checkpoint_metrics: [acc1]
+primary_checkpoint_metric: acc1
+early_stopping_monitor: acc1
+probe_full_mosi: false
 
 model:
   stage1_init_checkpoint: null
@@ -60,12 +65,18 @@ model:
 objective:
   lambda_base: 0.0
   lambda_syn: 1.0
+  # Linear warmup: λ_syn(e) = start + (e/warmup_epochs)*(λ_syn-start). 0 = no warmup.
+  lambda_syn_warmup_epochs: 0
+  lambda_syn_start: 0.0
   beta_keep: 0.1
   temperature: 0.05
   enabled_directions: [2]  # text-conditioned pilot
   direction_weights: [1.0, 1.0]
   candidate_mode: copy_anchor
   contrast_space: pre_projection
+  # Oracle diagnostics only (default unsupervised = none / α=1):
+  negative_label_policy: none  # none | downweight | exclude
+  same_label_negative_weight: 1.0
 
 geometry:
   M: 64

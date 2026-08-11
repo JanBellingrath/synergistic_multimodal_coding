@@ -9,10 +9,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CODE_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BASELINE_ROOT="${BASELINE_ROOT:-${HOME}/runs/infmasking_multibench_affective_baseline}"
+MASK_PADDING="${MASK_PADDING:-1}"
+if [[ "${MASK_PADDING}" == "1" || "${MASK_PADDING}" == "true" ]]; then
+  BASELINE_ROOT="${BASELINE_ROOT:-${HOME}/runs/infmasking_multibench_affective_baseline_masked_pad}"
+else
+  BASELINE_ROOT="${BASELINE_ROOT:-${HOME}/runs/infmasking_multibench_affective_baseline}"
+fi
 SUPER_DIR="${BASELINE_ROOT}/supervisor"
 LOG_DIR="${BASELINE_ROOT}/logs"
 CONF="${SCRIPT_DIR}/infmasking_stage1_affect.conf"
+export MASK_PADDING BASELINE_ROOT
 VENV_DIR="${CODE_DIR}/.venv-supervisor"
 SUPERVISORD="${VENV_DIR}/bin/supervisord"
 SUPERVISORCTL="${VENV_DIR}/bin/supervisorctl"
