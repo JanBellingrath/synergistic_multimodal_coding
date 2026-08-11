@@ -132,14 +132,24 @@ def _file_identity(path: Path, *, full_hash: bool = True, chunk: int = 1 << 20) 
     return digest
 
 
-def _flatten_label(y: Any) -> int:
-    """Parse nested Affect labels into exactly one integer class value."""
+def _unwrap_label(y: Any) -> Any:
+    """Unwrap nested Affect label containers down to a scalar."""
     lab = y
     while isinstance(lab, (list, tuple, np.ndarray)) and len(lab) == 1:
         lab = lab[0]
     if isinstance(lab, np.ndarray):
         lab = lab.item()
-    return int(lab)
+    return lab
+
+
+def _flatten_label(y: Any) -> int:
+    """Parse nested Affect labels into exactly one integer class value."""
+    return int(_unwrap_label(y))
+
+
+def _flatten_continuous_label(y: Any) -> float:
+    """Parse nested Affect labels into one continuous scalar (MOSI raw)."""
+    return float(_unwrap_label(y))
 
 
 def _drop_noise_augment(x: np.ndarray, *, seed: int, p: float = 0.5) -> np.ndarray:
@@ -230,13 +240,17 @@ class AffectPairedAdapter:
             repo_infmasking_root=repo_infmasking_root,
         )
 
+        # MOSI: keep continuous [-3, 3] labels for coarse-grain probes.
+        # Humor / sarcasm: keep InfMasking binary classification labels.
+        label_task = "regression" if self.dataset_alias == "mosi" else "classification"
+
         # Construct Affect only after the file check so we never trigger gdown.
         affect = Affect(
             str(path),
             dataset=self.dataset_alias,
             split=split,
             modalities=MODALITY_NAMES,
-            task="classification",
+            task=label_task,
             align=align,
             flatten_time_series=False,
             z_norm=False,
@@ -253,7 +267,8 @@ class AffectPairedAdapter:
         text: List[np.ndarray] = []
         lengths: List[int] = []
         # Labels kept private — not part of the PairedDatasetAdapter surface.
-        labels: List[int] = []
+        # MOSI stores continuous floats; other Affect tasks store class ints.
+        labels: List[Union[int, float]] = []
         source_indices: List[int] = []
 
         for src_i in indices:
@@ -285,7 +300,10 @@ class AffectPairedAdapter:
             vision.append(v)
             text.append(t)
             lengths.append(int(v.shape[0]))
-            labels.append(_flatten_label(y))
+            if label_task == "regression":
+                labels.append(_flatten_continuous_label(y))
+            else:
+                labels.append(_flatten_label(y))
             source_indices.append(int(src_i))
 
         self._finish_init(
@@ -306,7 +324,7 @@ class AffectPairedAdapter:
         cls,
         vision: Sequence[np.ndarray],
         text: Sequence[np.ndarray],
-        labels: Sequence[int],
+        labels: Sequence[Union[int, float]],
         *,
         dataset_alias: str = "humor",
         spec: Optional[AffectBenchmarkSpec] = None,
@@ -321,6 +339,10 @@ class AffectPairedAdapter:
             spec = get_affect_spec(dataset_alias)
         if data_path is None:
             data_path = f"in_memory://{spec.dataset_alias}_fixture"
+        if spec.dataset_alias == "mosi":
+            packed_labels: List[Union[int, float]] = [float(y) for y in labels]
+        else:
+            packed_labels = [int(y) for y in labels]
         return cls(
             dataset_alias=spec.dataset_alias,
             spec=spec,
@@ -331,7 +353,7 @@ class AffectPairedAdapter:
                 "data_path": data_path,
                 "vision": [np.asarray(v, dtype=np.float32) for v in vision],
                 "text": [np.asarray(t, dtype=np.float32) for t in text],
-                "labels": [int(y) for y in labels],
+                "labels": packed_labels,
                 "file_sha": file_sha,
             },
         )
@@ -381,7 +403,7 @@ class AffectPairedAdapter:
         vision: List[np.ndarray],
         text: List[np.ndarray],
         lengths: List[int],
-        labels: List[int],
+        labels: List[Union[int, float]],
         source_indices: List[int],
         file_sha: str,
         signature_cache_path: Optional[Union[str, Path]],
@@ -395,6 +417,7 @@ class AffectPairedAdapter:
         self._text = text
         self._lengths = lengths
         self._labels = labels
+        self._continuous_labels = self.dataset_alias == "mosi"
         self._source_indices = source_indices
         self._file_sha = file_sha
         default_sig_dir = Path(
@@ -556,7 +579,11 @@ class AffectPairedAdapter:
 
 
 class AffectSupervisedDataset(Dataset):
-    """Labeled Affect split for linear-probe evaluation only."""
+    """Labeled Affect split for linear-probe evaluation only.
+
+    For MOSI, labels are continuous floats in ``[-3, 3]`` (coarse-grained in the
+    probe). For humor / sarcasm they are integer class ids.
+    """
 
     def __init__(self, adapter: AffectPairedAdapter) -> None:
         if not isinstance(adapter, AffectPairedAdapter):
@@ -565,13 +592,17 @@ class AffectSupervisedDataset(Dataset):
         # Copy labels out so probe code never reaches into training adapter APIs
         # used by preprocessing / sampling.
         self.labels = list(adapter._labels)
+        self.continuous_labels = bool(getattr(adapter, "_continuous_labels", False))
 
     def __len__(self) -> int:
         return len(self.adapter)
 
     def __getitem__(self, index: int):
         v, t = self.adapter.load_unaugmented(index)
-        y = torch.tensor(self.labels[int(index)], dtype=torch.long)
+        if self.continuous_labels:
+            y = torch.tensor(float(self.labels[int(index)]), dtype=torch.float32)
+        else:
+            y = torch.tensor(int(self.labels[int(index)]), dtype=torch.long)
         return [v, t], y
 
     @staticmethod

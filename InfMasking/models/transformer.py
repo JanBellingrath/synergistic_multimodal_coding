@@ -48,21 +48,36 @@ class Transformer(nn.Module):
         """Apply Transformer to Input.
 
         Args:
-            x (torch.Tensor): Layer Input
+            x (torch.Tensor): Layer Input of shape ``(B, L, n_features)``.
 
         Returns:
-            torch.Tensor: Layer Output
+            If ``pad_value`` is None (legacy): ``torch.Tensor`` token sequence
+            (or last token when ``return_seq`` is False).
+            If ``pad_value`` is set: dict with ``token_embeddings`` and
+            ``attention_mask`` (True = pad / ignore), matching LanguageEncoder
+            so InfFusion can mask fusion attention the same way.
         """
+        key_padding_mask = None
+        if self.pad_value is not None:
+            # Collate pads trailing timesteps with ``pad_value`` (Affect: 0).
+            # True = ignore, PyTorch TransformerEncoder / InfFusion convention.
+            key_padding_mask = (x == self.pad_value).all(dim=-1)
+
         # From features to tokens
         x = self.conv(rearrange(x, 'b l n -> b n l'))
         x = rearrange(x, 'b n l -> b l n')
         if self.use_positional_embedding:
             x = x + self.positional_embedding[:, :x.size(1)]
-        # Encode tokens
-        x = self.transformer(x)
+        # Encode tokens (pads ignored when pad_value is set)
+        x = self.transformer(x, src_key_padding_mask=key_padding_mask)
         # Get the embedding
         if not self.return_seq:
             x = x[:, -1]
+        if key_padding_mask is not None:
+            return {
+                "token_embeddings": x,
+                "attention_mask": key_padding_mask,
+            }
         return x
 
 

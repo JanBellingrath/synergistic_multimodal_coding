@@ -39,14 +39,15 @@ synfonce_stage2_affect_resolve() {
 
   STAGE1_ARGS=()
   if [[ -n "${STAGE1_CKPT:-}" ]]; then
-    STAGE1_ARGS+=(stage1_init_checkpoint="${STAGE1_CKPT}")
+    # Quote for Hydra: ckpt filenames contain '=' (epoch=..-acc1=..).
+    STAGE1_ARGS+=("stage1_init_checkpoint='${STAGE1_CKPT}'")
   else
-    STAGE1_ARGS+=(stage1_baseline_root="${BASELINE}")
+    STAGE1_ARGS+=("stage1_baseline_root='${BASELINE}'")
   fi
 
   DATA_ARGS=()
   if [[ -n "${DATA_PATH:-}" ]]; then
-    DATA_ARGS+=(data_path="${DATA_PATH}")
+    DATA_ARGS+=("data_path='${DATA_PATH}'")
   fi
 
   VARIANT_EXTRA=()

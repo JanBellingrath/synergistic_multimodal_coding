@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import hydra
 import numpy as np
@@ -51,7 +51,16 @@ from synfonce.stage2.eval_probe import (
     Stage2LinearProbeCallback,
     make_supervised_loader,
     run_linear_probe,
+    run_mosi_coarse_probes,
 )
+from synfonce.stage2.mosi_checkpoint_metrics import (
+    MOSI_CHECKPOINT_METRIC_SPECS,
+    metric_mode,
+    parse_checkpoint_metrics,
+    sanitize_metric_filename,
+    select_best_for_metric,
+)
+from synfonce.stage2.mosi_labels import MOSI_COARSE_NS, MOSI_SELECTION_N
 from synfonce.stage2.module import (
     AnchorIndexDataset,
     CompatibilityBatchSampler,
@@ -64,6 +73,8 @@ from synfonce.stage2.synthetic import SyntheticFusionBackend, SyntheticPairedAda
 
 
 def _objective_from_cfg(cfg: DictConfig) -> Stage2ObjectiveConfig:
+    from synfonce.stage2.contracts import NegativeLabelPolicy
+
     obj = cfg.get("objective") or cfg.model.get("objective", {})
     mode = CandidateMode(str(obj.get("candidate_mode", "copy_anchor")))
     contrast = ContrastSpace(str(obj.get("contrast_space", "pre_projection")))
@@ -72,6 +83,7 @@ def _objective_from_cfg(cfg: DictConfig) -> Stage2ObjectiveConfig:
     direction_weights = None
     if dw is not None:
         direction_weights = (float(dw[0]), float(dw[1]))
+    policy = NegativeLabelPolicy(str(obj.get("negative_label_policy", "none")))
     return Stage2ObjectiveConfig(
         lambda_base=float(obj.get("lambda_base", 0.0)),
         lambda_syn=float(obj.get("lambda_syn", 1.0)),
@@ -83,6 +95,8 @@ def _objective_from_cfg(cfg: DictConfig) -> Stage2ObjectiveConfig:
         enabled_directions=dirs,
         candidate_mode=mode,
         contrast_space=contrast,
+        negative_label_policy=policy,
+        same_label_negative_weight=float(obj.get("same_label_negative_weight", 1.0)),
     )
 
 
@@ -361,7 +375,11 @@ def _select_stage2_checkpoint(
     ckpt_cb: ModelCheckpoint,
     init_fusion_path: Path,
 ) -> Dict[str, Any]:
-    """Choose init vs best-validation trained checkpoint; never prefer last-epoch alone."""
+    """Choose init vs best-validation trained checkpoint; never prefer last-epoch alone.
+
+    Prefer init on ties. Used by unit tests and as the Acc-7 / ``acc1`` rule.
+    Multi-metric training uses :func:`_select_and_persist_multi_metric`.
+    """
     initial = float(
         probe_cb.initial_val_acc1
         if probe_cb.initial_val_acc1 is not None
@@ -392,6 +410,111 @@ def _select_stage2_checkpoint(
         "best_trained_epoch": trained_epoch,
         "best_model_path": trained_path,
         "init_fusion_path": str(init_fusion_path),
+        "primary_metric": "acc1",
+    }
+
+
+def _persist_selected_fusion(
+    *,
+    selection: Dict[str, Any],
+    init_fusion_path: Path,
+    dest: Path,
+) -> Path:
+    """Write fusion weights for an init-or-trained selection to ``dest``."""
+    if selection["selected_type"] == "init":
+        dest.write_bytes(init_fusion_path.read_bytes())
+    else:
+        fusion_state = _extract_fusion_state_from_lightning(
+            selection["selected_checkpoint"]
+        )
+        torch.save(fusion_state, dest)
+    return dest
+
+
+def _select_and_persist_multi_metric(
+    *,
+    output_dir: Path,
+    probe_cb: Stage2LinearProbeCallback,
+    ckpt_cbs: Dict[str, ModelCheckpoint],
+    init_fusion_path: Path,
+    checkpoint_metrics: Sequence[str],
+    primary_metric: str,
+) -> Dict[str, Any]:
+    """Select + write ``selected_fusion_transformer.pt`` and per-metric copies."""
+    by_metric: Dict[str, Any] = {}
+    selected_paths: Dict[str, str] = {}
+    for metric in checkpoint_metrics:
+        ckpt_cb = ckpt_cbs[metric]
+        sel = select_best_for_metric(
+            metric=metric,
+            initial=probe_cb.initial_metrics.get(metric),
+            best_trained=float(
+                probe_cb.best_trained_metrics.get(
+                    metric,
+                    float("inf") if metric_mode(metric) == "min" else float("-inf"),
+                )
+            ),
+            best_trained_epoch=int(probe_cb.best_trained_epochs.get(metric, -1)),
+            trained_ckpt_path=(
+                str(ckpt_cb.best_model_path) if ckpt_cb.best_model_path else ""
+            ),
+            init_fusion_path=str(init_fusion_path),
+        )
+        if metric == primary_metric:
+            dest = output_dir / "selected_fusion_transformer.pt"
+        else:
+            dest = (
+                output_dir
+                / f"selected_fusion_transformer_{sanitize_metric_filename(metric)}.pt"
+            )
+        _persist_selected_fusion(
+            selection=sel, init_fusion_path=init_fusion_path, dest=dest
+        )
+        sel = dict(sel)
+        sel["selected_checkpoint"] = str(dest)
+        sel["selected_fusion_path"] = str(dest)
+        by_metric[metric] = sel
+        selected_paths[metric] = str(dest)
+
+    primary_sel = by_metric[primary_metric]
+    primary_path = output_dir / "selected_fusion_transformer.pt"
+    # Also keep a named primary alias for uniform post-hoc eval scripts.
+    primary_named = (
+        output_dir
+        / f"selected_fusion_transformer_{sanitize_metric_filename(primary_metric)}.pt"
+    )
+    if not primary_named.is_file():
+        primary_named.write_bytes(primary_path.read_bytes())
+        selected_paths[f"{primary_metric}_named"] = str(primary_named)
+
+    acc1_sel = by_metric.get("acc1", primary_sel)
+    return {
+        "selected_type": primary_sel["selected_type"],
+        "selected_checkpoint": str(primary_path),
+        "best_epoch": primary_sel["best_epoch"],
+        "initial_val_acc1": float(probe_cb.initial_metrics.get("acc1", float("nan"))),
+        "best_val_acc1": float(acc1_sel.get("best_val", probe_cb.best_val_acc1)),
+        "best_trained_val_acc1": float(
+            probe_cb.best_trained_metrics.get("acc1", probe_cb.best_trained_val_acc1)
+        ),
+        "best_trained_epoch": int(
+            probe_cb.best_trained_epochs.get("acc1", probe_cb.best_trained_epoch)
+        ),
+        "best_model_path": (
+            str(ckpt_cbs["acc1"].best_model_path)
+            if "acc1" in ckpt_cbs and ckpt_cbs["acc1"].best_model_path
+            else (
+                str(ckpt_cbs[primary_metric].best_model_path)
+                if ckpt_cbs[primary_metric].best_model_path
+                else ""
+            )
+        ),
+        "init_fusion_path": str(init_fusion_path),
+        "primary_metric": primary_metric,
+        "checkpoint_metrics": list(checkpoint_metrics),
+        "selected_by_metric": by_metric,
+        "selected_fusion_paths": selected_paths,
+        "selected_fusion_transformer_path": str(primary_path),
     }
 
 
@@ -516,6 +639,27 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
     train_loader = _make_affect_train_loader(module, batch_size, int(cfg.seed))
 
     val_adapter = _build_affect_adapter(cfg, spec, split="val")
+    mosi_full = bool(cfg.get("probe_full_mosi", spec.dataset_alias == "mosi"))
+    primary_metric = str(cfg.get("primary_checkpoint_metric", "acc1"))
+    if spec.dataset_alias == "mosi":
+        checkpoint_metrics = parse_checkpoint_metrics(
+            cfg.get("checkpoint_metrics", "all"),
+            default=("acc1",),
+        )
+    else:
+        checkpoint_metrics = parse_checkpoint_metrics(
+            cfg.get("checkpoint_metrics", ["acc1"]),
+            default=("acc1",),
+        )
+    if primary_metric not in checkpoint_metrics:
+        checkpoint_metrics = [primary_metric, *checkpoint_metrics]
+    for m in checkpoint_metrics:
+        if m not in MOSI_CHECKPOINT_METRIC_SPECS and m != "acc1":
+            raise ValueError(
+                f"Unknown checkpoint metric {m!r}; "
+                f"known={sorted(MOSI_CHECKPOINT_METRIC_SPECS)}"
+            )
+
     probe_cb = Stage2LinearProbeCallback(
         train_adapter,
         val_adapter,
@@ -524,23 +668,37 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
         run_on_fit_start=True,
         fastsearch=bool(cfg.get("probe_fastsearch", False)),
         max_iter=int(cfg.get("probe_max_iter", 100)),
+        full_mosi=mosi_full if spec.dataset_alias == "mosi" else False,
+        track_metrics=checkpoint_metrics,
     )
     logger = TensorBoardLogger(str(output_dir), name="logs")
-    ckpt_cb = ModelCheckpoint(
-        dirpath=os.path.join(logger.log_dir, "checkpoints"),
-        filename="{epoch:02d}-{acc1:.4f}",
-        monitor="acc1",
-        mode="max",
-        save_top_k=3,
-        save_last=True,
-    )
-    callbacks = [probe_cb, ckpt_cb]
+    ckpt_root = os.path.join(logger.log_dir, "checkpoints")
+    ckpt_cbs: Dict[str, ModelCheckpoint] = {}
+    for metric in checkpoint_metrics:
+        mode = metric_mode(metric) if metric in MOSI_CHECKPOINT_METRIC_SPECS else "max"
+        # Filename must include the monitored metric for Lightning formatting.
+        ckpt_cbs[metric] = ModelCheckpoint(
+            dirpath=os.path.join(ckpt_root, sanitize_metric_filename(metric)),
+            filename="{epoch:02d}-{" + metric + ":.4f}",
+            monitor=metric,
+            mode=mode,
+            save_top_k=1 if metric != primary_metric else 3,
+            save_last=(metric == primary_metric),
+        )
+    ckpt_cb = ckpt_cbs[primary_metric]
+    callbacks = [probe_cb, *ckpt_cbs.values()]
     patience = cfg.get("early_stopping_patience")
+    es_monitor = str(cfg.get("early_stopping_monitor", primary_metric))
     if patience is not None and int(patience) > 0:
+        es_mode = (
+            metric_mode(es_monitor)
+            if es_monitor in MOSI_CHECKPOINT_METRIC_SPECS
+            else "max"
+        )
         callbacks.append(
             EarlyStopping(
-                monitor="acc1",
-                mode="max",
+                monitor=es_monitor,
+                mode=es_mode,
                 patience=int(patience),
                 check_on_train_epoch_end=True,
             )
@@ -566,27 +724,20 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
             fit_kwargs["ckpt_path"] = resume
         trainer.fit(module, train_dataloaders=train_loader, **fit_kwargs)
 
-        selection = _select_stage2_checkpoint(
+        selection = _select_and_persist_multi_metric(
             output_dir=output_dir,
             probe_cb=probe_cb,
-            ckpt_cb=ckpt_cb,
+            ckpt_cbs=ckpt_cbs,
             init_fusion_path=init_fusion_path,
+            checkpoint_metrics=checkpoint_metrics,
+            primary_metric=primary_metric,
         )
 
         # Retain final-epoch snapshot, but test must not prefer it over selection.
         last_fusion_path = output_dir / "last_fusion_transformer.pt"
         torch.save(backend.encoder.fusion_transformer.state_dict(), last_fusion_path)
 
-        # Persist the selected fusion for reliable test reload.
-        selected_fusion_path = output_dir / "selected_fusion_transformer.pt"
-        if selection["selected_type"] == "init":
-            selected_fusion_path.write_bytes(init_fusion_path.read_bytes())
-        else:
-            fusion_state = _extract_fusion_state_from_lightning(
-                selection["selected_checkpoint"]
-            )
-            torch.save(fusion_state, selected_fusion_path)
-            selection["selected_checkpoint"] = str(selected_fusion_path)
+        selected_fusion_path = Path(selection["selected_fusion_transformer_path"])
 
         meta = {
             "seed": int(cfg.seed),
@@ -617,14 +768,46 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
             # Backward-compatible keys for older eval scripts.
             "fusion_transformer_path": str(selected_fusion_path),
             "best_model_path": selection.get("best_model_path"),
+            "probe_full_mosi": bool(probe_cb.full_mosi),
+            "primary_checkpoint_metric": primary_metric,
+            "early_stopping_monitor": es_monitor
+            if patience is not None and int(patience) > 0
+            else None,
         }
+        if probe_cb.mosi_coarse:
+            meta["probe_label_scheme"] = "mosi_coarse"
+            meta["probe_coarse_ns"] = list(MOSI_COARSE_NS)
+            meta["probe_selection_n"] = int(MOSI_SELECTION_N)
+            meta["initial_val_coarse"] = probe_cb.initial_coarse
+            meta["best_trained_val_coarse"] = probe_cb.best_trained_coarse
+            meta["probe_history"] = probe_cb.history
+            meta["initial_val_metrics"] = probe_cb.initial_metrics
+            meta["best_trained_val_metrics"] = probe_cb.best_trained_metrics
+            meta["best_trained_epochs_by_metric"] = probe_cb.best_trained_epochs
+            # For MOSI, acc1 in selection/checkpoints is 7-class accuracy.
+            meta["acc1_means"] = f"acc{MOSI_SELECTION_N}"
         (output_dir / "train_meta.json").write_text(json.dumps(meta, indent=2) + "\n")
-        print(
-            f"Selected stage-two checkpoint: type={selection['selected_type']} "
-            f"epoch={selection['best_epoch']} "
-            f"initial_val_acc1={selection['initial_val_acc1']:.4f} "
-            f"best_val_acc1={selection['best_val_acc1']:.4f}"
-        )
+        if probe_cb.mosi_coarse:
+            print(
+                f"Selected stage-two checkpoint (primary={primary_metric}): "
+                f"type={selection['selected_type']} "
+                f"epoch={selection['best_epoch']} "
+                f"metrics={checkpoint_metrics}"
+            )
+            for metric, sel in selection.get("selected_by_metric", {}).items():
+                print(
+                    f"  [{metric}] type={sel['selected_type']} "
+                    f"epoch={sel['best_epoch']} "
+                    f"val={sel['best_val']:.4f} "
+                    f"path={sel['selected_fusion_path']}"
+                )
+        else:
+            print(
+                f"Selected stage-two checkpoint: type={selection['selected_type']} "
+                f"epoch={selection['best_epoch']} "
+                f"initial_val_acc1={selection['initial_val_acc1']:.4f} "
+                f"best_val_acc1={selection['best_val_acc1']:.4f}"
+            )
         return
 
     if cfg.mode == "test":
@@ -711,14 +894,16 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
             return s1_module.extract_features(loader)
 
         # Final testing: official validation features choose probe regularization.
-        stage1_scores = run_linear_probe(
+        mosi_coarse = spec.dataset_alias == "mosi"
+        probe_fn = run_mosi_coarse_probes if mosi_coarse else run_linear_probe
+        stage1_scores = probe_fn(
             _extract_s1,
             train_loader_sup,
             test_loader,
             probe_val_loader=val_loader_sup,
             fastsearch=False,
         )
-        stage2_scores = run_linear_probe(
+        stage2_scores = probe_fn(
             module2.extract_features,
             train_loader_sup,
             test_loader,
@@ -752,6 +937,27 @@ def _run_affect_benchmark(cfg: DictConfig, spec: AffectBenchmarkSpec) -> None:
         out_jsonl = output_dir / "test_result.jsonl"
         write_results_jsonl([row], out_jsonl)
         write_results_csv([row], output_dir / "test_result.csv")
+        if mosi_coarse:
+            coarse_payload = {
+                "probe_label_scheme": "mosi_coarse",
+                "probe_coarse_ns": list(MOSI_COARSE_NS),
+                "probe_selection_n": int(MOSI_SELECTION_N),
+                "note": (
+                    "acc1 in test_result.* is 7-class accuracy; "
+                    "see stage1_test_coarse / stage2_test_coarse for all n."
+                ),
+                "stage1_test_coarse": stage1_scores,
+                "stage2_test_coarse": stage2_scores,
+                "deltas": {
+                    f"acc{n}": float(stage2_scores.get(f"acc{n}", float("nan")))
+                    - float(stage1_scores.get(f"acc{n}", float("nan")))
+                    for n in MOSI_COARSE_NS
+                },
+            }
+            (output_dir / "coarse_probe_test.json").write_text(
+                json.dumps(coarse_payload, indent=2) + "\n"
+            )
+            print(json.dumps(coarse_payload, indent=2))
         print(json.dumps(row.to_dict(), indent=2))
         return
 

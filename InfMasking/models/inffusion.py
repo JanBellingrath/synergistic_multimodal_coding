@@ -362,8 +362,11 @@ class InfFusion(nn.Module):
             for mask_mod in list_mask_mod: 
                 latent_tokens_ = [z for (z, m) in zip(latent_tokens, mask_mod) if m]
                 attn_mask_ = [attn for (attn, m) in zip(attn_mask, mask_mod) if m]
-                # 3. FusionTransformer forward pass
-                res1, res2 = self.fusion_transformer(latent_tokens_)
+                # 3. FusionTransformer forward pass (keep pad masks; InfMasking
+                # training always takes this branch via gen_all_possible_masks).
+                res1, res2 = self.fusion_transformer(
+                    latent_tokens_, key_padding_mask=attn_mask_
+                )
                 z.append(res1) 
                 mask_outputs.append(res2) 
         return z, mask_outputs

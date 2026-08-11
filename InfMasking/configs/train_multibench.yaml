@@ -7,6 +7,14 @@ seed: 42
 
 mode: "train"
 
+# Legacy MultiBench path keeps early stopping off (matches the historically
+# commented-out EarlyStopping callback). Paper-faithful Affect stage-one
+# training enables it via CLI: early_stopping=true.
+early_stopping: false
+early_stopping_patience: 20
+# Smoke-only: skip full linear probing (logs dummy acc1 for checkpoint filenames).
+smoke_skip_probe: false
+
 trainer:
   _target_: pytorch_lightning.Trainer
   accelerator: "auto" # Accelerator given to pytorch-lightning Trainer (eg `cpu` or `gpu`)

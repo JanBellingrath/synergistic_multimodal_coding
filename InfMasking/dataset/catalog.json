@@ -3,13 +3,13 @@
     "path": "/tmpdir/bellingr/data/infmasking_data/mimic/im.pk"
   },
   "mosi": {
-    "path": "/tmpdir/bellingr/data/infmasking_data/mosi/mosi_data.pkl"
+    "path": "dataset/affective_data/mosi/mosi_data.pkl"
   },
   "humor": {
-    "path": "/tmpdir/bellingr/data/infmasking_data/humor/humor.pkl"
+    "path": "dataset/affective_data/humor/humor.pkl"
   },
   "sarcasm": {
-    "path": "/tmpdir/bellingr/data/infmasking_data/sarcasm/sarcasm.pkl"
+    "path": "dataset/affective_data/sarcasm/sarcasm.pkl"
   },
   "visionandtouch": {
     "path": "/tmpdir/bellingr/data/infmasking_data/visionandtouch/triangle_real_data"

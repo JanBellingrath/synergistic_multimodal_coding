@@ -28,14 +28,23 @@ def _directional_structured_loss(
     positive_index: torch.Tensor,  # (B,)
     temperature: float,
     candidate_mask: Optional[torch.Tensor] = None,  # (B, C) True=valid
+    candidate_weights: Optional[torch.Tensor] = None,  # (B, C) >=0; None => 1
 ) -> Dict[str, torch.Tensor]:
+    """Weighted structured InfoNCE.
+
+    With optional non-negative ``candidate_weights`` ``w`` (positive column
+    should be 1), probabilities are
+
+        p_ij ∝ w_ij exp(s_ij / τ)
+
+    implemented as ``logits + log(w)`` before softmax / logsumexp.
+    """
     B, C, _D = z_keys.shape
     logits = (z_keys * z_query.unsqueeze(1)).sum(dim=-1) / temperature  # (B, C)
     neg = _neg_inf(logits.dtype)
+    arange_b = torch.arange(B, device=z_query.device)
 
     if candidate_mask is not None:
-        # Positives must be valid.
-        arange_b = torch.arange(B, device=z_query.device)
         pos_valid = candidate_mask[arange_b, positive_index]
         if not bool(pos_valid.all()):
             bad = (~pos_valid).nonzero(as_tuple=False).view(-1).tolist()
@@ -44,7 +53,24 @@ def _directional_structured_loss(
             )
         logits = logits.masked_fill(~candidate_mask, neg)
 
-    arange_b = torch.arange(B, device=z_query.device)
+    if candidate_weights is not None:
+        if candidate_weights.shape != logits.shape:
+            raise ValueError(
+                f"candidate_weights shape {tuple(candidate_weights.shape)} != "
+                f"logits {tuple(logits.shape)}"
+            )
+        w = candidate_weights.to(device=logits.device, dtype=logits.dtype)
+        if bool((w < 0).any()):
+            raise ValueError("candidate_weights must be non-negative")
+        # Positives must keep unit weight so α-downweighting only hits negatives.
+        w = w.clone()
+        w[arange_b, positive_index] = 1.0
+        logits = logits + torch.where(
+            w > 0,
+            w.clamp_min(torch.finfo(logits.dtype).tiny).log(),
+            torch.full_like(logits, neg),
+        )
+
     pos_logits = logits[arange_b, positive_index]
     denom = torch.logsumexp(logits, dim=1)
     loss = -(pos_logits - denom).mean()
@@ -54,6 +80,8 @@ def _directional_structured_loss(
         neg_mask[arange_b, positive_index] = False
         if candidate_mask is not None:
             neg_mask = neg_mask & candidate_mask
+        if candidate_weights is not None:
+            neg_mask = neg_mask & (candidate_weights.to(logits.device) > 0)
         n_neg = neg_mask.sum(dim=1).clamp_min(1)
         # Use finite logits only for mean-neg diagnostic
         finite_logits = logits.masked_fill(~neg_mask, 0.0)
@@ -66,6 +94,7 @@ def _directional_structured_loss(
             if candidate_mask is not None
             else torch.tensor(float(C), device=logits.device)
         )
+        probs = torch.softmax(logits, dim=1)
 
     return {
         "loss": loss,
@@ -74,6 +103,8 @@ def _directional_structured_loss(
         "score_gap": score_gap,
         "acc": acc,
         "n_candidates": n_cand,
+        "probs": probs.detach(),
+        "logits": logits.detach(),
     }
 
 
@@ -83,6 +114,7 @@ def structured_synfonce_direction(
     positive_index: torch.Tensor,  # (B,)
     temperature: float,
     candidate_mask: Optional[torch.Tensor] = None,
+    candidate_weights: Optional[torch.Tensor] = None,
     prefix: str = "d",
 ) -> Dict[str, torch.Tensor]:
     """Symmetric structured loss for one conditioning direction."""
@@ -106,8 +138,12 @@ def structured_synfonce_direction(
     q1 = z1[arange_b, positive_index]
     q2 = z2[arange_b, positive_index]
 
-    fwd = _directional_structured_loss(q1, z2, positive_index, temperature, candidate_mask)
-    rev = _directional_structured_loss(q2, z1, positive_index, temperature, candidate_mask)
+    fwd = _directional_structured_loss(
+        q1, z2, positive_index, temperature, candidate_mask, candidate_weights
+    )
+    rev = _directional_structured_loss(
+        q2, z1, positive_index, temperature, candidate_mask, candidate_weights
+    )
     loss = 0.5 * (fwd["loss"] + rev["loss"])
     return {
         "loss": loss,
@@ -118,6 +154,8 @@ def structured_synfonce_direction(
         f"{prefix}_pos_logit": 0.5 * (fwd["pos_logit"] + rev["pos_logit"]),
         f"{prefix}_mean_neg_logit": 0.5 * (fwd["mean_neg_logit"] + rev["mean_neg_logit"]),
         f"{prefix}_n_candidates": fwd["n_candidates"],
+        f"{prefix}_probs_forward": fwd["probs"],
+        f"{prefix}_probs_reverse": rev["probs"],
     }
 
 
@@ -201,6 +239,7 @@ class StructuredSynFoNCELoss(nn.Module):
                 positive_index=pack["positive_index"],
                 temperature=self._tau(d),
                 candidate_mask=pack.get("candidate_mask"),
+                candidate_weights=pack.get("candidate_weights"),
                 prefix=prefix,
             )
             term = alphas[d] * d_out["loss"]

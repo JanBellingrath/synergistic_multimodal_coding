@@ -2,8 +2,20 @@
 # MOSI (internal alias: mosi) stage-two SynFoNCE benchmark config.
 # Vision width 20, text width 300 — do not reuse UR-FUNNY/MUSTARD vision encoders.
 #
+# Probe labels: continuous MOSI scores are coarse-grained as binary / 5-class /
+# 7-class (standard discrete setups). Every epoch also records the continuous
+# ridge + InfMasking metrics from evaluation/mosi_full_eval.py.
+#
+# Model selection: ``primary_checkpoint_metric`` (default Acc-7 via Lightning
+# ``acc1``) chooses ``selected_fusion_transformer.pt``. With
+# ``checkpoint_metrics=all`` (default), best fusions for Acc-2 / MAE / Corr /
+# ridge Acc-7 / Inf-bal are also saved as
+# ``selected_fusion_transformer_<metric>.pt``.
+#
 # Usage:
 #   python main_synfonce_stage2.py --config-name=benchmark/synfonce_stage2_mosi mode=preprocess seed=42
+#   # subset of checkpoint monitors:
+#   ... checkpoint_metrics=acc1,acc2_nonzero,mae
 
 defaults:
   - synfonce_stage2_affect_base
@@ -12,3 +24,9 @@ defaults:
 name: SynFoNCEStage2MOSI
 benchmark: mosi
 output_root: /tmpdir/bellingr/runs/synfonce_stage2_mosi
+
+# Always compute full MOSI val metrics each epoch; save best ckpt per metric.
+probe_full_mosi: true
+checkpoint_metrics: all
+primary_checkpoint_metric: acc1
+early_stopping_monitor: acc1

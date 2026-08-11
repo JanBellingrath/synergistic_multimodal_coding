@@ -19,6 +19,7 @@ from synfonce.stage2.contracts import (
     ContrastSpace,
     EncodedModality,
     FrozenFusionBackend,
+    NegativeLabelPolicy,
     NeighborhoodTables,
     PairedDatasetAdapter,
     SamplerBackend,
@@ -27,7 +28,21 @@ from synfonce.stage2.contracts import (
 from synfonce.stage2.diagnostics import condition_only_retrieval
 from synfonce.stage2.objective import Stage2Objective
 from synfonce.stage2.repro import augmentation_seed
-from synfonce.stage2.sampling import sample_candidate_ids
+from synfonce.stage2.sampling import sample_candidate_ids, same_label_candidate_weights
+
+
+def _adapter_int_labels(adapter: PairedDatasetAdapter) -> List[int]:
+    """Diagnostic/oracle access to integer task labels (Affect adapters)."""
+    labels = getattr(adapter, "_labels", None)
+    if labels is None:
+        raise AttributeError(
+            "Adapter has no _labels; negative_label_policy requires labeled Affect data"
+        )
+    if bool(getattr(adapter, "_continuous_labels", False)):
+        raise ValueError(
+            "negative_label_policy requires discrete labels (not continuous MOSI)"
+        )
+    return [int(y) for y in labels]
 
 
 def _group_by_compatibility(
@@ -227,6 +242,11 @@ class Stage2SynFoNCEModule(LightningModule):
                 _eligible_group_for_anchor(self.adapter, a, len(self.adapter))
                 for a in anchors
             ]
+            oracle_labels = None
+            conditioner = None
+            if self.sampler == SamplerBackend.OPPOSITE_LABEL_REFILL:
+                oracle_labels = _adapter_int_labels(self.adapter)
+                conditioner = self._C_for_direction(d)
             raw_ids = sample_candidate_ids(
                 tables,
                 anchors,
@@ -237,6 +257,8 @@ class Stage2SynFoNCEModule(LightningModule):
                 sample_ids=sample_ids,
                 conditioning_direction=d,
                 eligible_indices_per_anchor=elig_per,
+                labels=oracle_labels,
+                conditioner=conditioner,
             )
             cand = fuse_candidates_for_direction(
                 self.adapter,
@@ -256,11 +278,43 @@ class Stage2SynFoNCEModule(LightningModule):
                 z1 = self.backend.project(z1.reshape(Bb * Cc, -1)).view(Bb, Cc, -1)
                 z2 = self.backend.project(z2.reshape(Bb * Cc, -1)).view(Bb, Cc, -1)
 
-            syn_directions[d] = {
+            pack: Dict[str, torch.Tensor] = {
                 "z_view1": z1,
                 "z_view2": z2,
                 "positive_index": cand.positive_index.to(self.device),
             }
+            policy = self.objective_cfg.negative_label_policy
+            if policy != NegativeLabelPolicy.NONE:
+                alpha = (
+                    0.0
+                    if policy == NegativeLabelPolicy.EXCLUDE
+                    else float(self.objective_cfg.same_label_negative_weight)
+                )
+                w = same_label_candidate_weights(
+                    cand.candidate_ids,
+                    cand.positive_index,
+                    _adapter_int_labels(self.adapter),
+                    alpha=alpha,
+                )
+                pack["candidate_weights"] = w.to(self.device)
+                with torch.no_grad():
+                    pos = cand.positive_index
+                    same = []
+                    labels = _adapter_int_labels(self.adapter)
+                    for b in range(cand.candidate_ids.shape[0]):
+                        y_a = int(labels[int(cand.candidate_ids[b, int(pos[b])])])
+                        for c in range(cand.candidate_ids.shape[1]):
+                            if c == int(pos[b]):
+                                continue
+                            if int(labels[int(cand.candidate_ids[b, c])]) == y_a:
+                                same.append(1.0)
+                            else:
+                                same.append(0.0)
+                    log_extra[f"dir{d}_frac_same_label_negs"] = torch.tensor(
+                        float(sum(same) / max(len(same), 1))
+                    )
+                    log_extra[f"dir{d}_same_label_alpha"] = torch.tensor(float(alpha))
+            syn_directions[d] = pack
             log_extra[f"dir{d}_n_cand"] = torch.tensor(float(self.K + 1))
 
             if mode == CandidateMode.REAL_PAIR:
